@@ -113,6 +113,61 @@ def _chart_title(chart) -> str:
         return ""
 
 
+def _merged_span(sheet, cell_ref: str) -> Optional[str]:
+    """Return the merged range containing ``cell_ref`` when the cell is not its anchor.
+
+    Writing to a non-anchor cell of a merged range is not a valid edit (the range owns one
+    value); the engine reports it instead of raising an openpyxl ``AttributeError`` in the
+    middle of a multi-operation batch.
+    """
+
+    from openpyxl.utils import range_boundaries
+
+    cleaned = cell_ref.replace("$", "").upper()
+    for merged in getattr(sheet, "merged_cells", []) and sheet.merged_cells.ranges or []:
+        min_col, min_row, max_col, max_row = range_boundaries(str(merged))
+        anchor = _cell_ref(min_row, min_col)
+        if anchor == cleaned:
+            return None
+        if _CELL_RE.match(cleaned):
+            letters = re.match(r"^([A-Z]+)([0-9]+)$", cleaned)
+            if not letters:
+                return None
+            from openpyxl.utils import column_index_from_string
+
+            column, row = column_index_from_string(letters.group(1)), int(letters.group(2))
+            if min_row <= row <= max_row and min_col <= column <= max_col:
+                return str(merged)
+    return None
+
+
+def _cached_formula_cells(path: Path) -> int:
+    """Count formula cells that still carry a cached result in the stored file.
+
+    openpyxl loads formulas without their cached values and writes the workbook back without
+    them, so any edit loses the cached numbers until Excel/LibreOffice recalculates.  The engine
+    says how many values that affects instead of silently dropping them.
+    """
+
+    try:
+        workbook = _load(path, data_only=True)
+        stored = _load(path, data_only=False)
+    except KnowledgeError:
+        return 0
+    count = 0
+    for name in stored.sheetnames:
+        sheet = stored[name]
+        cached = workbook[name] if name in workbook.sheetnames else None
+        if cached is None:
+            continue
+        for row in sheet.iter_rows():
+            for cell in row:
+                if isinstance(cell.value, str) and cell.value.startswith("="):
+                    if cached.cell(row=cell.row, column=cell.column).value is not None:
+                        count += 1
+    return count
+
+
 def read_xlsx(path: Path, ref: DocumentRef, request: ReadRequest) -> ReadResponse:
     workbook = _load(path, data_only=False)
     cached = _load(path, data_only=True)
@@ -268,6 +323,7 @@ def create_xlsx(
     template: Optional[Path] = None,
     metadata: Optional[Dict[str, Any]] = None,
     sheet_name: str = "Sheet1",
+    start_row: Optional[int] = None,
 ) -> bytes:
     from openpyxl import Workbook, load_workbook
     from openpyxl.styles import Font
@@ -282,7 +338,16 @@ def create_xlsx(
     if metadata:
         _apply_metadata(workbook, metadata)
 
-    row_cursor = 1
+    # A template is kept whole: generated content starts below its existing rows instead of
+    # overwriting the header or the data the template was chosen for.
+    if start_row is not None:
+        row_cursor = max(1, int(start_row))
+    elif template and sheet.max_row and any(
+        cell.value is not None for row in sheet.iter_rows() for cell in row
+    ):
+        row_cursor = int(sheet.max_row) + 2
+    else:
+        row_cursor = 1
     for block in blocks:
         if block.kind.value == "heading":
             sheet.cell(row=row_cursor, column=1, value=block.text).font = Font(bold=True, size=14)
@@ -341,6 +406,7 @@ def apply_xlsx(path: Path, ref: DocumentRef, operations: List[Any]) -> ApplyResu
     from openpyxl.chart import BarChart, LineChart, PieChart, Reference
     from openpyxl.worksheet.table import Table as XLTable, TableStyleInfo
 
+    cached_before = _cached_formula_cells(path)
     workbook = _load(path, data_only=False)
     applied: List[str] = []
     skipped: List[str] = []
@@ -356,6 +422,10 @@ def apply_xlsx(path: Path, ref: DocumentRef, operations: List[Any]) -> ApplyResu
                 continue
             if not operation.cell or not _CELL_RE.match(operation.cell.replace("$", "").upper()):
                 skipped.append(f"set_cell:invalid_cell:{operation.cell}")
+                continue
+            merged = _merged_span(sheet, operation.cell)
+            if merged is not None:
+                skipped.append(f"set_cell:merged_cell:{operation.sheet}!{operation.cell}:{merged}")
                 continue
             value = operation.formula or operation.value
             if operation.formula is not None or (
@@ -433,6 +503,8 @@ def apply_xlsx(path: Path, ref: DocumentRef, operations: List[Any]) -> ApplyResu
         else:
             skipped.append(f"{kind}:unsupported_for_xlsx")
 
+    if cached_before:
+        warnings.append(f"cached_values_dropped:{cached_before}")
     buffer = io.BytesIO()
     workbook.save(buffer)
     return ApplyResult(buffer.getvalue(), applied, skipped, warnings, diff)

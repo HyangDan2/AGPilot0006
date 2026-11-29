@@ -51,6 +51,14 @@ class Settings:
     # deployment (Gateway-sourced) and read at request time; when absent, Vision is
     # reported unavailable and OCR/text fallback is used instead.
     KNOWLEDGE_VISION_CAPABILITY_FILE: Optional[str] = os.getenv("KNOWLEDGE_VISION_CAPABILITY_FILE", None)
+    # R21 FIX-03: the actual runtime call. The Gateway route decides the model (never a name
+    # here); without these the analyzer is not bound and Vision reports `analyzer_not_bound`.
+    KNOWLEDGE_VISION_GATEWAY_URL: str = os.getenv(
+        "KNOWLEDGE_VISION_GATEWAY_URL", os.getenv("AGTOOLS_GATEWAY_URL", "")
+    )
+    KNOWLEDGE_VISION_GATEWAY_ROUTE: str = os.getenv("KNOWLEDGE_VISION_GATEWAY_ROUTE", "hd2ai-admin")
+    KNOWLEDGE_VISION_GATEWAY_TOKEN: str = os.getenv("KNOWLEDGE_VISION_GATEWAY_TOKEN", "")
+    KNOWLEDGE_VISION_TIMEOUT_SECONDS: float = float(os.getenv("KNOWLEDGE_VISION_TIMEOUT_SECONDS", "60"))
     KNOWLEDGE_OCR_ENABLED: bool = os.getenv("KNOWLEDGE_OCR_ENABLED", "false").lower() in ("true", "1", "yes")
 
     def init_directories(self) -> None:

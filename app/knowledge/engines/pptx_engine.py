@@ -164,9 +164,24 @@ def _shape_node(shape, slide_index: int, shape_index: int, presentation) -> Opti
             text="\n".join(paragraphs),
             locator=locator,
             style=";".join(style_bits)[:120],
-            meta={"placeholder": getattr(getattr(shape, "placeholder_format", None), "type", None) is not None},
+            meta={"placeholder": _placeholder_type(shape)},
         )
     return None
+
+
+def _placeholder_type(shape) -> Optional[str]:
+    """Placeholder type, or ``None`` for a plain text box.
+
+    ``shape.placeholder_format`` raises ``ValueError`` for a non-placeholder shape, so reading a
+deck that mixes placeholders with added text boxes must not touch it blindly.
+    """
+
+    try:
+        placeholder = shape.placeholder_format
+    except (ValueError, AttributeError):
+        return None
+    value = getattr(placeholder, "type", None)
+    return getattr(value, "name", value) if value is not None else None
 
 
 def read_pptx(path: Path, ref: DocumentRef, request: ReadRequest) -> ReadResponse:
@@ -322,6 +337,13 @@ def create_pptx(
     slide = presentation.slides.add_slide(layout) if layout is not None else None
     cursor_top = Inches(1.6)
     for block in blocks:
+        if block.kind.value == "page_break":
+            # A page break starts the next slide; this is how a multi-slide spec keeps one
+            # logical slide per page instead of piling everything onto the first slide.
+            layout = _layout(presentation, None)
+            slide = presentation.slides.add_slide(layout) if layout is not None else None
+            cursor_top = Inches(1.6)
+            continue
         if block.kind.value == "heading":
             if slide is None:
                 slide = presentation.slides.add_slide(_layout(presentation, None))
@@ -373,6 +395,38 @@ def _apply_metadata(presentation, metadata: Dict[str, Any]) -> None:
 
 def _slide_id_list(presentation):
     return presentation.slides._sldIdLst
+
+
+def _replace_in_frame(text_frame, find: str, replace: str, all_occurrences: bool) -> int:
+    """Replace inside a text frame run-aware, counting real occurrences.
+
+    Formatting lives on runs, so the replacement stays inside the run that holds the needle;
+    a paragraph with no runs is rewritten as a whole (it has no formatting to lose).
+    """
+
+    if not find:
+        return 0
+    total = 0
+    for paragraph in text_frame.paragraphs:
+        for run in paragraph.runs:
+            if find not in run.text:
+                continue
+            if all_occurrences:
+                total += run.text.count(find)
+                run.text = run.text.replace(find, replace)
+            else:
+                run.text = run.text.replace(find, replace, 1)
+                return 1
+        if not paragraph.runs and find in paragraph.text:
+            count = paragraph.text.count(find) if all_occurrences else 1
+            paragraph.text = (
+                paragraph.text.replace(find, replace) if all_occurrences
+                else paragraph.text.replace(find, replace, 1)
+            )
+            total += count
+            if not all_occurrences:
+                return 1
+    return total
 
 
 def apply_pptx(path: Path, ref: DocumentRef, operations: List[Any]) -> ApplyResult:
@@ -441,20 +495,18 @@ def apply_pptx(path: Path, ref: DocumentRef, operations: List[Any]) -> ApplyResu
             for slide in presentation.slides:
                 for shape in slide.shapes:
                     if getattr(shape, "has_text_frame", False) and shape.has_text_frame:
-                        for paragraph in shape.text_frame.paragraphs:
-                            for run in paragraph.runs:
-                                if operation.find and operation.find in run.text:
-                                    run.text = (
-                                        run.text.replace(operation.find, operation.replace or "")
-                                        if operation.all_occurrences
-                                        else run.text.replace(operation.find, operation.replace or "", 1)
-                                    )
-                                    total += 1
-                            if operation.find and operation.find in paragraph.text and not paragraph.runs:
-                                paragraph.text = paragraph.text.replace(
-                                    operation.find, operation.replace or ""
-                                )
-                                total += 1
+                        total += _replace_in_frame(shape.text_frame, operation.find, operation.replace or "", operation.all_occurrences)
+                    # A deck's tables and speaker notes are part of its text: a document-wide
+                    # replace must not leave a stale value inside a table cell or the notes pane.
+                    if getattr(shape, "has_table", False) and shape.has_table:
+                        for row in shape.table.rows:
+                            for cell in row.cells:
+                                total += _replace_in_frame(cell.text_frame, operation.find, operation.replace or "", operation.all_occurrences)
+                notes = getattr(slide, "notes_slide", None)
+                if notes is not None:
+                    for shape in notes.shapes:
+                        if getattr(shape, "has_text_frame", False) and shape.has_text_frame:
+                            total += _replace_in_frame(shape.text_frame, operation.find, operation.replace or "", operation.all_occurrences)
             if total:
                 applied.append(f"replace_text:{total}")
                 diff.append(f"replaced {total} run(s) of {operation.find!r}")
@@ -465,7 +517,11 @@ def apply_pptx(path: Path, ref: DocumentRef, operations: List[Any]) -> ApplyResu
                 skipped.append("insert_image:no_data")
                 continue
             slides = list(presentation.slides)
-            slide = slides[(operation.slide or len(slides)) - 1]
+            index = operation.slide or len(slides)
+            if not 1 <= index <= len(slides):
+                skipped.append(f"insert_image:slide_out_of_range:{index}")
+                continue
+            slide = slides[index - 1]
             data = base64.b64decode(operation.image_base64.split(",", 1)[-1])
             slide.shapes.add_picture(io.BytesIO(data), Inches(1), Inches(1), width=Inches(6))
             applied.append("insert_image")

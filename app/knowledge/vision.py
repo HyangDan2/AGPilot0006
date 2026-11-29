@@ -1,25 +1,38 @@
-"""Vision Engine interface (WP-07).
+"""Vision Engine interface (WP-07 / FIX-03).
 
 A vision model is never chosen here. The deployment writes the Gateway's model capability
 snapshot to ``KNOWLEDGE_VISION_CAPABILITY_FILE``; this module reads it, reports the model and
 its source, and calls whatever analyzer the deployment bound to it. When no capability says
 "vision", the engine reports ``vision_unavailable`` and falls back to OCR or the document's own
 text layer — it never invents a description.
+
+``GatewayVisionAnalyzer`` is the real runtime call: it posts the image to the AI Gateway's
+``/internal/{route}/chat/completions`` route, which owns the model choice.  The Mock/real
+boundary is explicit — an injected analyzer always wins (tests), and without a Gateway URL and
+route token the analyzer is not bound at all, so ``status()`` says ``analyzer_not_bound`` rather
+than pretending Vision ran.
 """
 
 from __future__ import annotations
 
+import base64
 import io
 import json
 import os
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, Dict, Optional
+from typing import Any, Callable, Dict, Optional
+
+import httpx
 
 from app.config import settings
 from app.knowledge.contracts import VisionCapability
 
 Analyzer = Callable[[bytes, str, str], str]
+DEFAULT_VISION_PROMPT = (
+    "이 이미지의 내용을 한국어로 설명하세요. 표·차트·도식은 구조와 핵심 수치를 보존하고, "
+    "읽을 수 없는 부분은 추측하지 말고 '판독 불가'라고 적으세요."
+)
 
 
 @dataclass
@@ -47,6 +60,8 @@ class VisionEngine:
     @classmethod
     def from_settings(cls, analyzer: Optional[Analyzer] = None) -> "VisionEngine":
         capability = load_vision_capability()
+        if analyzer is None and capability.available:
+            analyzer = GatewayVisionAnalyzer.from_settings()
         return cls(capability, analyzer=analyzer)
 
     # ------------------------------------------------------------------ status
@@ -116,6 +131,114 @@ class VisionEngine:
             return pytesseract.image_to_string(image) or None
         except Exception:
             return None
+
+
+class GatewayVisionAnalyzer:
+    """Real Vision runtime call: AGTools -> AI Gateway ``/internal/{route}/chat/completions``.
+
+    The Gateway route owns the model; this class only carries the image and the prompt.  It is
+    constructed from settings and never from a request body, so a document cannot ask for a
+    different model or endpoint.
+    """
+
+    def __init__(
+        self,
+        *,
+        base_url: str,
+        route: str,
+        token: str,
+        model: Optional[str] = None,
+        timeout: float = 60.0,
+        client: Optional[httpx.Client] = None,
+        max_tokens: int = 1024,
+    ) -> None:
+        self.base_url = (base_url or "").strip().rstrip("/")
+        self.route = (route or "hd2ai-admin").strip()
+        self.token = token or ""
+        self.model = model
+        self.timeout = float(timeout)
+        self._client = client
+        self.max_tokens = max_tokens
+
+    @property
+    def configured(self) -> bool:
+        return bool(self.base_url and self.token)
+
+    @classmethod
+    def from_settings(cls) -> Optional["GatewayVisionAnalyzer"]:
+        analyzer = cls(
+            base_url=getattr(settings, "KNOWLEDGE_VISION_GATEWAY_URL", "") or "",
+            route=getattr(settings, "KNOWLEDGE_VISION_GATEWAY_ROUTE", "hd2ai-admin") or "hd2ai-admin",
+            token=getattr(settings, "KNOWLEDGE_VISION_GATEWAY_TOKEN", "") or "",
+            timeout=float(getattr(settings, "KNOWLEDGE_VISION_TIMEOUT_SECONDS", 60) or 60),
+        )
+        return analyzer if analyzer.configured else None
+
+    def endpoint(self) -> str:
+        return f"{self.base_url}/internal/{self.route}/chat/completions"
+
+    def payload(self, image: bytes, mime_type: str, prompt: str = "") -> Dict[str, Any]:
+        data = base64.b64encode(image).decode("ascii")
+        body: Dict[str, Any] = {
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": prompt or DEFAULT_VISION_PROMPT},
+                        {"type": "image_url", "image_url": {"url": f"data:{mime_type or 'image/png'};base64,{data}"}},
+                    ],
+                }
+            ],
+            "stream": False,
+            "max_tokens": self.max_tokens,
+        }
+        if self.model:
+            body["model"] = self.model
+        return body
+
+    def __call__(self, image_bytes: bytes, mime_type: str, prompt: str = "") -> str:
+        if not image_bytes:
+            raise RuntimeError("empty_image")
+        if not self.configured:
+            raise RuntimeError("vision_gateway_not_configured")
+        headers = {"Authorization": f"Bearer {self.token}", "Content-Type": "application/json"}
+        client_kwargs = {"timeout": self.timeout, "trust_env": False}
+        if self._client is not None:
+            response = self._client.post(self.endpoint(), json=self.payload(image_bytes, mime_type, prompt), headers=headers)
+        else:
+            with httpx.Client(**client_kwargs) as client:
+                response = client.post(self.endpoint(), json=self.payload(image_bytes, mime_type, prompt), headers=headers)
+        if response.status_code >= 400:
+            raise RuntimeError(f"vision_gateway_http_{response.status_code}")
+        try:
+            body = response.json()
+        except ValueError as exc:
+            raise RuntimeError("vision_gateway_non_json") from exc
+        text = _extract_message_text(body)
+        if not text:
+            raise RuntimeError("vision_empty_answer")
+        return text
+
+
+def _extract_message_text(payload: Any) -> str:
+    if not isinstance(payload, dict):
+        return ""
+    choices = payload.get("choices")
+    if not isinstance(choices, list) or not choices:
+        return ""
+    message = choices[0].get("message") if isinstance(choices[0], dict) else None
+    if not isinstance(message, dict):
+        return ""
+    content = message.get("content")
+    if isinstance(content, str):
+        return content.strip()
+    if isinstance(content, list):
+        parts = []
+        for item in content:
+            if isinstance(item, dict) and isinstance(item.get("text"), str):
+                parts.append(item["text"])
+        return "\n".join(parts).strip()
+    return ""
 
 
 def load_vision_capability(path: Optional[str] = None) -> VisionCapability:

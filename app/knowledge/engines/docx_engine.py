@@ -362,31 +362,37 @@ def _apply_metadata(document, metadata: Dict[str, Any]) -> None:
 def _replace_in_paragraph(paragraph, find: str, replace: str, all_occurrences: bool) -> int:
     """Replace text run-aware when possible, otherwise inside the paragraph text.
 
-    Run-aware replacement preserves each run's formatting. When the needle crosses run
-    boundaries we rewrite the paragraph text into the first run and clear the others, which is
-    the only option DOCX offers without a full text-mapping pass; the paragraph style itself is
-    preserved.
+    Run-aware replacement preserves each run's formatting.  With ``all_occurrences`` off exactly
+    one occurrence is replaced, even when the needle appears in several runs or several times in
+    the first run: a single-occurrence edit must not rewrite the rest of the paragraph.
     """
 
-    count = 0
+    if not find:
+        return 0
+    total = 0
     for run in paragraph.runs:
-        if find and find in run.text:
-            run.text = run.text.replace(find, replace) if all_occurrences else run.text.replace(find, replace, 1)
-            count += run.text.count(replace) if all_occurrences else 1
-    if count:
-        return count
+        if find not in run.text:
+            continue
+        if all_occurrences:
+            total += run.text.count(find)
+            run.text = run.text.replace(find, replace)
+            continue
+        run.text = run.text.replace(find, replace, 1)
+        return 1
+    if total:
+        return total
     text = paragraph.text
-    if find and find in text:
-        replacements = text.count(find) if all_occurrences else 1
-        new_text = text.replace(find, replace) if all_occurrences else text.replace(find, replace, 1)
-        if paragraph.runs:
-            paragraph.runs[0].text = new_text
-            for run in paragraph.runs[1:]:
-                run.text = ""
-        else:
-            paragraph.text = new_text
-        return replacements
-    return 0
+    if find not in text:
+        return 0
+    replacements = text.count(find) if all_occurrences else 1
+    new_text = text.replace(find, replace) if all_occurrences else text.replace(find, replace, 1)
+    if paragraph.runs:
+        paragraph.runs[0].text = new_text
+        for run in paragraph.runs[1:]:
+            run.text = ""
+    else:
+        paragraph.text = new_text
+    return replacements
 
 
 def _body_paragraph(document, index: int):
