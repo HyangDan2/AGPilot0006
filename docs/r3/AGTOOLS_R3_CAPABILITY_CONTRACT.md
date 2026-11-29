@@ -275,8 +275,10 @@ OfficeCapabilityAdapter (ABC)                 # AGPilot0005 app/workflow/office_
 
 ```bash
 cd worktrees/r3/agtools-int01
-PYTHONPATH=/workspace/runtmp/agtools-int01-deps /workspace/.venv-r2canvas/bin/python -m pytest tests/test_r3_capabilities.py -v
+/workspace/.venv-r2canvas/bin/python -m pytest tests/test_r3_capabilities.py -v
 ```
+
+이 파일은 표준 라이브러리와 `app/config.py`만 쓰므로 추가 설치 없이 돈다. 라우트 API 테스트(`tests/test_r3_office_api.py`, `tests/test_knowledge_xlsx.py` 등)는 `requirements.txt` 의 파서 의존성과 `openpyxl` · `python-multipart` 가 설치된 환경이 필요하다(`pip install -r requirements.txt openpyxl python-multipart`).
 
 | 항목 | 테스트 |
 | --- | --- |
