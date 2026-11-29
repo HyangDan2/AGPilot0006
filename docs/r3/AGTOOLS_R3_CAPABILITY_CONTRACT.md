@@ -331,6 +331,7 @@ capability collisions: {}
 | 2026-11-28 | WP-07 실제 구현(`AGPilot0005 app/workflow/registry.py`)에 맞춰 정렬: 13필드, `permission`(read/write/admin), `side_effect`(none/read/write/external/destructive), `error_contract` 매핑, namespace `agtools`, capability 1:1 분리. 교차 저장소 등록 검증 추가 |
 | 2026-11-29 | INT-01: `ec158fe` + `98113bc` 통합. R2.1 `dk/v1`·`r3-office/v1` 라우트 19개를 편입해 38종이 되었고, 공통 Capability Interface 5종을 전부 `provided`로 갱신(`service`/`method`/`endpoint` 추가, `workspace.file.write`는 AGCore 응답). `agtools.dk_error/v1` 오류 계약 신설, `knowledge.delete`를 `destructive` + 승인 필요로 분류 |
 | 2026-11-29 | WP-01(WO-INT-02): 잔존 결함 종결 — `test_root_page` 기대값을 AGTools 콘솔 계약(4a28962)에 맞춤, 웹 검색 provider 더블 시그니처 교정, 캐시가 공개 테넌트 RPM을 우회하던 제품 결함 수정. 전체 스위트 `140 passed, 0 failed` |
+| 2026-11-29 | WP-03(WO-INT-02): `QP-06`(비-ASCII 파일명 500) · `QP-07`(`request.cursor` 미소비) 제품 결함 교정, 회귀 테스트 6종 추가. 전체 스위트 `147 passed, 0 failed` (§12) |
 
 ---
 
@@ -345,3 +346,22 @@ capability collisions: {}
 | 위 교정으로 드러난 제품 결함 | **제품 결함** | 공유 TTL 캐시를 테넌트 RPM 검사보다 먼저 읽어, 공개 테넌트가 캐시된 답 1건으로 한도 없이 검색 가능 | `search()`에서 `_check_rate_limit`를 캐시 조회 **앞**으로 이동(캐시 적중도 카운트). 회귀 테스트 `test_a_cached_answer_is_still_charged_against_the_rate_limit` 추가 |
 
 검증 환경은 `docs/r3/DEPENDENCY_LOCK.txt`에 고정했다. 전체 스위트: `python -m pytest -q` → **140 passed**.
+
+---
+
+## 12. WP-03 잔존 결함 종결 — QP-06(P1) · QP-07(P2) (2026-11-29)
+
+`WO-INT-02` WP-03 검증에서 드러난 두 결함은 모두 **제품 결함**이며, 계약 표면(`dk/v1`)의 응답 형식과 부분 읽기 규약에 직접 영향을 준다.
+
+| 항목 | 분류 | 원인 | 조치 |
+| --- | --- | --- | --- |
+| `QP-06` (P1) `GET /knowledge/documents/{id}/content` | **제품 결함** | `app/api/v1/knowledge.py`가 `Content-Disposition: inline; filename="{ref.name}"`을 그대로 만들었다. HTTP 헤더는 latin-1로 인코딩되므로 한국어·중국어·이모지가 든 파일명에서 `UnicodeEncodeError: 'latin-1' codec can't encode characters`가 나 다운로드가 500으로 실패했다 | `app/core/http_headers.py`의 `content_disposition()`을 신설해 RFC 6266/5987 형식으로 내보낸다: `inline; filename="<ASCII 폴백>"; filename*=UTF-8''<percent-encoded UTF-8>`. 폴백 이름은 확장자를 유지하고 `A-Za-z0-9-_.`만 남기며(남는 문자가 없으면 `document`), 따옴표·백슬래시·제어문자는 제거해 헤더 인젝션을 막는다. 회귀 테스트 `tests/test_knowledge_api.py::test_download_keeps_a_non_latin1_filename_in_content_disposition`(200 응답, ASCII 폴백, `filename*` 디코딩 결과가 원본 이름과 일치, 헤더가 latin-1 인코딩 가능) |
+| `QP-07` (P2) `pdf_engine.read_pdf` 부분 읽기 | **제품 결함** | `next_cursor=f"page:{n}"`만 발급하고 `request.cursor`를 읽지 않았다. 호출자가 커서를 돌려보내도 같은 첫 윈도가 그대로 다시 왔으므로(`stats.chars`·노드 동일), `max_chars`를 넘는 PDF는 **두 번째 윈도부터 영원히 읽을 수 없었다** | `read_pdf`가 커서를 파싱해 해당 지점부터 이어 읽는다. 형식은 `page:<페이지>` 또는 `page:<페이지>:<오프셋>`(페이지 안 문자 오프셋)이고 호출자에게는 불투명하다. 윈도 시작 페이지 필터, 한 페이지가 `max_chars`보다 클 때는 노드 단위로 잘라 `page:<n>:<오프셋>`을 발급해 같은 페이지를 여러 번에 나눠 읽으며, 중복·누락 없이 전 구간을 덮는다. 잘못된 형식·문서 밖 페이지·요청 `pages` 윈도 밖 커서는 `invalid_request`로 거절한다(`detail.expected`에 형식 안내). 회귀 테스트 5종: `test_cursor_resumes_at_the_page_it_names`, `test_cursor_walk_reads_every_page_exactly_once`, `test_cursor_reads_one_oversized_page_across_windows`, `test_invalid_cursor_is_a_contract_error`, `test_cursor_outside_requested_page_window_is_rejected` |
+
+계약 관점 유의점:
+
+* `next_cursor`는 여전히 불투명 문자열이다. AGCore는 값을 해석하지 말고 `truncated=true`일 때 그대로 `read` 요청의 `cursor`로 돌려보내면 된다(xlsx의 `sheet:<name>:row:<n>`과 같은 규약).
+* `next_cursor=null`이 곧 마지막 윈도다. 커서를 소비하지 않아 같은 응답이 반복되는 경로는 이제 없으며, 회귀 테스트가 커서 전진(`next_cursor != cursor`)을 단언한다.
+* 두 결함 모두 라우트·capability 변화가 없다(`app/r3_capabilities.py` 갱신 불필요, §8.3).
+
+검증: 교정 전 기준 `141 passed` → 교정 후 `python -m pytest -q` **147 passed, 0 failed**(추가 회귀 테스트 6종 포함). 교정 전 코드에서 새 테스트 6종이 모두 실패하고 교정 후 전부 통과함을 확인했다.

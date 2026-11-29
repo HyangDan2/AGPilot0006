@@ -14,6 +14,7 @@ from fastapi.responses import Response
 
 from app.config import settings
 from app.core.auth import CallerContext, get_current_caller
+from app.core.http_headers import content_disposition
 from app.core.resource_limits import read_upload_stream_safely
 from app.knowledge.contracts import (
     CONTRACT_VERSION,
@@ -159,7 +160,8 @@ def download_document(
     return Response(
         content=data,
         media_type=ref.mime_type,
-        headers={"Content-Disposition": f'inline; filename="{ref.name}"'},
+        # Korean and other non-latin-1 names must go through RFC 5987 (`filename*=UTF-8''...`).
+        headers={"Content-Disposition": content_disposition(ref.name)},
     )
 
 

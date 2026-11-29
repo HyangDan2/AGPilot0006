@@ -98,6 +98,31 @@ def test_upload_read_search_update_rollback_flow(tmp_path):
     assert download.content.startswith(b"PK")
 
 
+def test_download_keeps_a_non_latin1_filename_in_content_disposition(tmp_path):
+    """QP-06: Korean document names used to raise a latin-1 UnicodeEncodeError (HTTP 500)."""
+
+    from urllib.parse import unquote
+
+    client = TestClient(app)
+    docx_path = make_docx(tmp_path / "한글 문서 보고서 (최종).docx")
+    created = _upload(client, docx_path, DOCX)
+    document_id = created["document"]["document_id"]
+
+    download = client.get(f"/api/v1/knowledge/documents/{document_id}/content", headers=AUTH)
+    assert download.status_code == 200, download.text
+    assert download.content.startswith(b"PK")
+
+    header = download.headers["content-disposition"]
+    assert header.startswith("inline;")
+    # Legacy clients read the ASCII filename; RFC 5987 clients read the real one.
+    ascii_part = header.split("filename=", 1)[1].split(";", 1)[0].strip('"')
+    assert ascii_part.isascii() and ascii_part.endswith(".docx")
+    assert "filename*=UTF-8''" in header
+    assert unquote(header.split("filename*=UTF-8''", 1)[1]) == "한글 문서 보고서 (최종).docx"
+    # The header itself must stay latin-1 encodable, which is what raised before.
+    header.encode("latin-1")
+
+
 def test_create_from_blocks_and_update_sheet(tmp_path):
     client = TestClient(app)
     create = client.post(

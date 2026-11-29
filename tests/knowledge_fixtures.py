@@ -125,6 +125,26 @@ def make_pdf(path: Path, pages: int = 3) -> Path:
     return path
 
 
+def make_long_pdf(path: Path, lines: int = 55) -> Path:
+    """One page whose text is far larger than a small `max_chars`, so it spans several windows."""
+
+    import fitz
+
+    document = fitz.open()
+    page = document.new_page()
+    y = 40
+    for index in range(lines):
+        page.insert_text((30, y), long_pdf_line(index), fontsize=7)
+        y += 14
+    document.save(str(path))
+    document.close()
+    return path
+
+
+def long_pdf_line(index: int) -> str:
+    return f"Long paragraph line {index} on a single oversized page."
+
+
 def make_encrypted_pdf(path: Path) -> Path:
     import fitz
 

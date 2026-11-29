@@ -10,7 +10,14 @@ Handled explicitly
 * damaged documents            -> ``corrupt_content``
 * page limit                   -> ``page_limit_exceeded``
 * scanned pages without text   -> ``no_text_layer`` warning + vision/OCR hook
-* large documents              -> page windows and ``next_cursor``
+* large documents              -> page windows and a resumable ``next_cursor``
+
+Cursor format (opaque to callers, parsed here):
+
+* ``page:<n>``         resume at 1-based page ``n``, from its first block
+* ``page:<n>:<offset>`` resume inside page ``n`` after ``offset`` characters of its text, so a
+  single page larger than ``max_chars`` can be read across several calls without repeating or
+  dropping text.
 """
 
 from __future__ import annotations
@@ -64,6 +71,57 @@ def page_count(path: Path) -> int:
         document.close()
 
 
+def _parse_cursor(cursor: Optional[str], total: int) -> Tuple[int, int]:
+    """`page:<n>` / `page:<n>:<offset>` -> (page, offset). Invalid cursors are contract errors."""
+
+    if not cursor:
+        return 1, 0
+    parts = str(cursor).strip().split(":")
+    detail = {"cursor": cursor, "expected": "page:<page>[:<offset>]"}
+    if len(parts) not in (2, 3) or parts[0] != "page":
+        raise KnowledgeError(KnowledgeErrorCode.INVALID_REQUEST, "invalid cursor", detail=detail)
+    try:
+        page = int(parts[1])
+        offset = int(parts[2]) if len(parts) == 3 else 0
+    except (TypeError, ValueError) as exc:
+        raise KnowledgeError(KnowledgeErrorCode.INVALID_REQUEST, "invalid cursor", detail=detail) from exc
+    if page < 1 or page > total or offset < 0:
+        raise KnowledgeError(
+            KnowledgeErrorCode.INVALID_REQUEST,
+            "cursor outside document",
+            detail={"cursor": cursor, "total": total},
+        )
+    return page, offset
+
+
+def _node_chars(node: DocNode) -> int:
+    """Characters this node covers in the page text coordinate (block text + one separator)."""
+
+    text = node.text or ""
+    return len(text) + 1 if text else 0
+
+
+def _clip_page_nodes(
+    page_nodes: List[DocNode], page_citations: List[Citation], remaining: int
+) -> Tuple[List[DocNode], List[Citation], int]:
+    """Take as many leading nodes of one oversized page as fit, plus the chars they cover.
+
+    Returns at least one text node when the page has text, so a resumed read always advances.
+    """
+
+    kept: List[DocNode] = []
+    emitted = 0
+    for node in page_nodes:
+        length = _node_chars(node)
+        if kept and length and emitted + length > remaining:
+            break
+        kept.append(node)
+        emitted += length
+    pages = {node.locator.page for node in kept if node.locator is not None}
+    citations = [citation for citation in page_citations if citation.locator.page in pages]
+    return kept, citations, emitted
+
+
 def read_pdf(path: Path, ref: DocumentRef, request: ReadRequest) -> ReadResponse:
     started = time.monotonic()
     document = _open(path)
@@ -100,25 +158,52 @@ def read_pdf(path: Path, ref: DocumentRef, request: ReadRequest) -> ReadResponse
         if request.mode is ReadMode.OUTLINE:
             return _outline(document, ref, pages, started, warnings)
 
+        # A cursor is how a caller asks for the window after the one it already has; without this
+        # the same first window came back forever and large PDFs could never be read past it.
+        start_page, start_offset = _parse_cursor(request.cursor, total)
+        if request.cursor:
+            pages = [page for page in pages if page >= start_page]
+            if not pages:
+                raise KnowledgeError(
+                    KnowledgeErrorCode.INVALID_REQUEST,
+                    "cursor outside requested page window",
+                    detail={"cursor": request.cursor, "pages": request.pages},
+                )
+
         nodes: List[DocNode] = []
         citations: List[Citation] = []
         stats = ReadStats(pages=total)
         consumed = 0
-        next_page: Optional[int] = None
+        next_cursor: Optional[str] = None
 
         for page_number in pages:
             page = document.load_page(page_number - 1)
             text = page.get_text("text") or ""
-            if consumed + len(text) > request.max_chars and nodes:
-                next_page = page_number
+            offset = start_offset if page_number == start_page else 0
+            page_length = max(0, len(text) - offset)
+            if nodes and consumed + page_length > request.max_chars:
+                next_cursor = f"page:{page_number}"
                 break
             page_nodes, page_citations, page_warnings = _extract_page(
-                document, page, page_number, ref, request
+                document, page, page_number, ref, request, text_offset=offset
             )
+            page_chars = sum(_node_chars(node) for node in page_nodes)
+            if page_chars and consumed + page_chars > request.max_chars:
+                page_nodes, page_citations, emitted = _clip_page_nodes(
+                    page_nodes, page_citations, request.max_chars - consumed
+                )
+                warnings.extend(page_warnings)
+                nodes.extend(page_nodes)
+                citations.extend(page_citations)
+                consumed += emitted
+                stats.tables += sum(1 for node in page_nodes if node.kind is NodeKind.TABLE)
+                stats.images += sum(1 for node in page_nodes if node.kind is NodeKind.IMAGE)
+                next_cursor = f"page:{page_number}:{offset + emitted}"
+                break
             warnings.extend(page_warnings)
             nodes.extend(page_nodes)
             citations.extend(page_citations)
-            consumed += len(text)
+            consumed += page_length
             stats.tables += sum(1 for node in page_nodes if node.kind is NodeKind.TABLE)
             stats.images += sum(1 for node in page_nodes if node.kind is NodeKind.IMAGE)
 
@@ -130,8 +215,8 @@ def read_pdf(path: Path, ref: DocumentRef, request: ReadRequest) -> ReadResponse
             mode=request.mode,
             nodes=nodes,
             citations=citations,
-            truncated=next_page is not None,
-            next_cursor=f"page:{next_page}" if next_page else None,
+            truncated=next_cursor is not None,
+            next_cursor=next_cursor,
             warnings=warnings,
             stats=stats,
         )
@@ -186,7 +271,12 @@ def _outline(document, ref: DocumentRef, pages: List[int], started: float, warni
 
 
 def _extract_page(
-    document, page, page_number: int, ref: DocumentRef, request: ReadRequest
+    document,
+    page,
+    page_number: int,
+    ref: DocumentRef,
+    request: ReadRequest,
+    text_offset: int = 0,
 ) -> Tuple[List[DocNode], List[Citation], List[str]]:
     nodes: List[DocNode] = []
     citations: List[Citation] = []
@@ -210,6 +300,9 @@ def _extract_page(
 
     index = 0
     page_text_parts: List[str] = []
+    # `text_offset` resumes inside a page that did not fit one window: earlier blocks are skipped
+    # and the straddling block starts where the previous window stopped.
+    position = 0
     for block in blocks:
         text_parts: List[str] = []
         bold = False
@@ -225,6 +318,18 @@ def _extract_page(
         text = "\n".join(text_parts).strip()
         if not text:
             continue
+        if text_offset:
+            block_end = position + len(text)
+            if block_end <= text_offset:
+                position = block_end + 1
+                continue
+            text = text[text_offset - position :]
+            position = block_end + 1
+            text_offset = 0
+            if not text:
+                continue
+        else:
+            position += len(text) + 1
         index += 1
         page_text_parts.append(text)
         is_heading = (
