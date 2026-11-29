@@ -2,7 +2,7 @@
 
 - 문서 ID: `r3-capability/v1` (구현: `app/r3_capabilities.py`)
 - 대상 저장소: `HyangDan2/AGPilot0006` (HD²Lab Document Intelligence Service, v2.0.0)
-- 브랜치: `feat/r3-workflow-extensibility`
+- 브랜치: `integration/r3-handoff-candidate` (INT-01: `feat/r21-document-knowledge-engine` `ec158fe` + `feat/r3-workflow-extensibility` `98113bc`)
 - 짝 문서: AGCore R3 `AGPilot0005 app/workflow/registry.py`(WP-07 `UnifiedToolSpec`), `office_adapter.py`(WP-03 공통 Capability Interface), `AGPilot0010 docs/r3/GATEWAY_R3_CONTRACT.md`, `AGPilot0011 docs/r3/HD2AI_R3_WORKFLOW_CONTRACT.md`
 - 기존 문서: `docs/API_CONTRACT.md`, `docs/ARCHITECTURE.md`, AGPilot0005 `docs/TOOL_ADAPTER_CONTRACT_AGPILOT0006.md`
 
@@ -14,7 +14,7 @@ R3 Workflow(Planner → Step 실행 → Human Approval)가 AGTools의 기존 R2.
 
 | 포함 | 제외 |
 | --- | --- |
-| `app/api/v1/*.py`에 선언된 공개 서비스 라우트 19개(+별칭 1개) | `/api/v1/settings/**` 관리자 콘솔 라우트 16개 |
+| `app/api/v1/*.py`에 선언된 공개 서비스 라우트 38개(+별칭 1개) | `/api/v1/settings/**` 관리자 콘솔 라우트 16개 |
 | 각 라우트의 입력/출력 JSON Schema, 권한 등급, 부작용 등급, 타임아웃, 오류 계약 | 워크플로 상태 저장·스케줄링·승인 보관 (AGCore R3 소관) |
 | R2.1 파서/라이터/RAG를 R3가 소비하는 공통 Capability Interface 매핑 | 파서·라이터·RAG 내부 구현 변경 (금지) |
 | Mock/Runtime 어댑터 분리 계약 | 제품 UI (AGPilot0011 소관) |
@@ -33,7 +33,7 @@ AGTools는 이미 AGCore v1용 선언적 툴 매니페스트(`GET /api/v1/tools/
 
 | 항목 | AGCore v1 매니페스트 (`tool_manifest.py`) | R3 Capability Manifest (`r3_capabilities.py`) |
 | --- | --- | --- |
-| 목적 | LLM function calling용 도구 7종 + 전역 ON/OFF | Planner/Execution 엔진용 capability 서술 19종 |
+| 목적 | LLM function calling용 도구 7종 + 전역 ON/OFF | Planner/Execution 엔진용 capability 서술 38종 |
 | 스키마 | `{schema, provider, version, tools[]}` | `{schema, contract, provider, service, spec_fields, capabilities[], bindings[], …}` |
 | 항목 단위 | `name, category, kind, default_enabled, is_read_only, description, parameters, endpoint` | WP-07 `UnifiedToolSpec` 13필드 (+ 별도 `bindings[]` 블록) |
 | ON/OFF | 파일 상태(`tool_manifest_state.json`) 반영 | 없음 (정적·읽기 전용). 실행 가능 여부는 v1 매니페스트가 결정 |
@@ -129,7 +129,8 @@ WP-07 스펙에는 전송 정보가 없다. AGTools는 이를 끼워 넣지 않�
 
 | 계약 `id` | 형태 | 사용처 |
 | --- | --- | --- |
-| `agtools.http_error/v1` | `{"detail": "<사람용 문자열>"}` + HTTP 상태, `retryable`/`non_retryable` 목록 포함 | 동기 라우트 전부 |
+| `agtools.http_error/v1` | `{"detail": "<사람용 문자열>"}` + HTTP 상태, `retryable`/`non_retryable` 목록 포함 | 동기 라우트 전부(구 표면 · `r3-office/v1`) |
+| `agtools.dk_error/v1` | `{"error": {code, message, detail, retryable}}` + 코드별 HTTP 상태 | R2.1 `dk/v1`(`/api/v1/knowledge/*`) |
 | `agtools.parse_job/v1` | `http_error/v1` 상속 + `document.status`의 `status="failed"`, `error_message` | 비동기 파싱(`POST /documents` → 202) |
 
 - 상태 코드: 400 입력 오류, 401 토큰 없음/불일치, 403 소유권 위반, 404 대상 없음(교차 테넌트 포함), 409 스냅샷 변경/파싱 미완료/커서 불일치, 413 용량 초과, 422 파싱 불가·파라미터 범위 위반, 429 레이트리밋, 502/503 상위 제공자 장애.
@@ -140,17 +141,19 @@ WP-07 스펙에는 전송 정보가 없다. AGTools는 이를 끼워 넣지 않�
 
 ## 4. 공통 Capability Interface (R2.1 ↔ R3 Workflow)
 
-AGCore R3 `OFFICE_CAPABILITIES`(`app/workflow/office_adapter.py`)의 5개 capability에 대한 AGTools 충족도다. **충족되지 않은 capability는 Mock 어댑터가 담당하며, Runtime 어댑터가 조용히 대체 구현을 만들지 않는다.**
+AGCore R3 `OFFICE_CAPABILITIES`(`app/workflow/office_adapter.py`)의 5개 capability에 대한 충족도다. **충족되지 않은 capability는 Mock 어댑터가 담당하며, Runtime 어댑터가 조용히 대체 구현을 만들지 않는다.**
 
-| Capability | AGTools 상태 | 제공 도구 | 비고 |
-| --- | --- | --- | --- |
-| `workspace.rag.search` | ✅ provided | `document.search` | R2.1 하이브리드 검색(FTS5/BM25 + 벡터, RRF). **단일 문서 범위**이며 워크스페이스 횡단 검색은 미제공 |
-| `office.docx.compare` | ❌ not_provided | — | 비교 기능 없음. Mock 필요 |
-| `office.xlsx.analyze` | ❌ not_provided | — | 업로드 허용 형식이 PDF/DOCX/PPTX뿐 |
-| `office.pptx.generate` | ❌ not_provided | — | PPTX는 파싱 전용(렌더는 래스터 이미지) |
-| `workspace.file.write` | ❌ not_provided | — | `docx.from_markdown`은 AGTools 생성파일만 쓰고 관리형 워크스페이스에 쓰지 못함 |
+INT-01 기준으로 **5종 전부 `provided`** 다. 각 항목은 `service`(누가 응답하는가)·`method`·`endpoint`를 함께 밝혀, 소비자가 어느 서비스로 어댑터를 돌릴지 추측하지 않게 한다. AGTools가 응답하는 4종은 `provider`가 이 매니페스트의 도구 이름과 같고 바인딩과 일치한다(`test_shared_capability_interface_is_consistent`).
 
-AGTools가 R3에 추가로 기여하는 capability(§6): `document.ingest.parse`, `document.metadata.read`, `document.job.status`, `document.structure.outline`, `document.structure.section`, `document.text.read`, `document.chunk.list`, `document.chunk.read`, `document.figure.read`, `document.asset.read`, `document.manifest.read`, `document.convert.docx_to_markdown`, `document.convert.docx_to_markdown_inline`, `document.convert.markdown_to_docx`, `document.generated_file.read`, `web.search`, `web.fetch`, `registry.tool_manifest.read`.
+| Capability | 상태 | 서비스 | 도구 · 라우트 | 비고 |
+| --- | --- | --- | --- | --- |
+| `workspace.rag.search` | ✅ provided | agtools | `document.search` · POST `/api/v1/documents/{id}/search` | R2.1 하이브리드 검색(FTS5/BM25 + 벡터, RRF). **단일 문서 범위**이며 워크스페이스 횡단 검색은 AGCore `POST /api/v1/knowledge/search` 소관 |
+| `office.docx.compare` | ✅ provided | agtools | `office.docx.compare` · POST `/api/v1/docx/compare` | 두 저장 리비전의 문단/런 단위 텍스트 비교, added/removed + 유사도 |
+| `office.xlsx.analyze` | ✅ provided | agtools | `office.xlsx.analyze` · POST `/api/v1/xlsx/analyze` | 행·열 수와 열별 요약 통계. 캐시된 셀 값을 읽고 수식은 재계산하지 않는다 |
+| `office.pptx.generate` | ✅ provided | agtools | `office.pptx.generate` · POST `/api/v1/pptx/generate` | 슬라이드 블록 → 저장된 PPTX 문서. 템플릿의 master/layout/theme 유지 |
+| `workspace.file.write` | ✅ provided | **agcore** | `knowledge.r3_bridge.write_workspace_file` · POST `/api/v1/workspace/files` | AGCore R2.1 `r3-office/v1` 브리지(`AGPilot0005 8fbc0fd`). 호출자가 소유한 워크스페이스에만 쓰고 `overwrite` 기본값은 false. **AGTools는 관리형 워크스페이스에 쓰지 못하므로 이 capability는 AGCore로 어댑터를 돌려야 한다** |
+
+AGTools가 R3에 추가로 기여하는 capability(§6): `document.ingest.parse`, `document.metadata.read`, `document.job.status`, `document.structure.outline`, `document.structure.section`, `document.text.read`, `document.chunk.list`, `document.chunk.read`, `document.figure.read`, `document.asset.read`, `document.manifest.read`, `document.convert.docx_to_markdown`, `document.convert.docx_to_markdown_inline`, `document.convert.markdown_to_docx`, `document.generated_file.read`, `web.search`, `web.fetch`, `registry.tool_manifest.read`, 그리고 INT-01에서 채택한 R2.1 `dk/v1`·`r3-office/v1` 19종(`knowledge.*` 15종 + `office.*` 3종 + `r3.office.surface.read` 1종).
 
 > **capability 1:1 규칙**: WP-07은 capability 하나에 라이브 구현 하나만 허용한다(`DuplicateCapabilityError`). 그래서 "이미 저장된 문서를 변환"(`docx.to_markdown`)과 "업로드 파일을 즉시 변환"(`docx.to_markdown_upload`)은 **다른 capability**(`document.convert.docx_to_markdown` / `document.convert.docx_to_markdown_inline`)로 분리했다. 후자는 문서 id가 없어 결과의 청크·도면을 나중에 참조할 수 없으므로, 계획 단계에서 같은 capability로 취급하면 안 된다.
 
@@ -192,14 +195,15 @@ OfficeCapabilityAdapter (ABC)                 # AGPilot0005 app/workflow/office_
 
 | 도구 | 이유 |
 | --- | --- |
-| `docx.from_markdown` | 24시간 보관되는 파일을 생성(사용자에게 링크가 노출됨) — 유일한 `approval_required: true` |
+| `docx.from_markdown` | 24시간 보관되는 파일을 생성(사용자에게 링크가 노출됨) — 승인 필요 |
+| `knowledge.delete` | 문서와 모든 리비전·색인 항목을 삭제한다. 되돌릴 리비전이 남지 않으므로(`side_effect=destructive`) 승인 필요 |
 | `document.parse` | 승인 불필요: 사용자가 직접 올린 문서의 수집이며 테넌트 내부에만 남는다 |
 
 `document.parse`가 `write` 등급인데도 승인을 요구하지 않는 것은 의도적이다. 승인 게이트는 **되돌릴 수 없거나 외부로 나가는 결과**에만 건다. 반대로 파일 생성은 사용자가 받게 되는 산출물이므로 게이트를 건다.
 
 ---
 
-## 6. Capability 인벤토리 (19종)
+## 6. Capability 인벤토리 (38종)
 
 | name (정규 이름 `agtools.*`) | capability | method · path | permission | side_effect | approval | timeout |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -223,6 +227,34 @@ OfficeCapabilityAdapter (ABC)                 # AGPilot0005 app/workflow/office_
 | `web.fetch` | `web.fetch` | POST `/api/v1/web/fetch` | write | external | – | 30s |
 | `tools.manifest` | `registry.tool_manifest.read` | GET `/api/v1/tools/manifest` | read | read | – | 10s |
 
+### 6.1 R2.1 `dk/v1` · `r3-office/v1` 표면 (INT-01 채택, 19종)
+
+`feat/r21-document-knowledge-engine`(`ec158fe`)이 추가한 라우트로, INT-01에서 매니페스트에 편입해 라우트 진실을 회복했다. 오류 본문은 `agtools.dk_error/v1`(`{"error": {code, message, detail, retryable}}`)이며, 저하된 검색은 오류가 아니라 200 + `degraded=true`다.
+
+| name (정규 이름 `agtools.*`) | capability | method · path | permission | side_effect | approval | timeout |
+| --- | --- | --- | --- | --- | --- | --- |
+| `knowledge.manifest` | `knowledge.contract.manifest` | GET `/api/v1/knowledge/manifest` | read | read | – | 10s |
+| `knowledge.upload` | `knowledge.document.store` | POST `/api/v1/knowledge/documents` | write | write | – | 180s |
+| `knowledge.create_from_blocks` | `knowledge.document.compose` | POST `/api/v1/knowledge/documents/from-blocks` | write | write | – | 60s |
+| `knowledge.list` | `knowledge.document.list` | GET `/api/v1/knowledge/documents` | read | read | – | 10s |
+| `knowledge.get` | `knowledge.document.metadata.read` | GET `/api/v1/knowledge/documents/{document_id}` | read | read | – | 10s |
+| `knowledge.download` | `knowledge.document.download` | GET `/api/v1/knowledge/documents/{document_id}/content` | read | read | – | 30s |
+| `knowledge.read` | `knowledge.document.read` | POST `/api/v1/knowledge/read` | read | read | – | 45s |
+| `knowledge.read_inline` | `knowledge.document.read_inline` | POST `/api/v1/knowledge/read-inline` | read | read | – | 45s |
+| `knowledge.search` | `knowledge.retrieval.search` | POST `/api/v1/knowledge/search` | read | read | – | 45s |
+| `knowledge.update` | `knowledge.document.update` | POST `/api/v1/knowledge/documents/{document_id}/update` | write | write | – | 60s |
+| `knowledge.revisions` | `knowledge.document.revisions` | GET `/api/v1/knowledge/documents/{document_id}/revisions` | read | read | – | 10s |
+| `knowledge.rollback` | `knowledge.document.rollback` | POST `/api/v1/knowledge/documents/{document_id}/rollback` | write | write | – | 30s |
+| `knowledge.validate` | `knowledge.document.validate` | POST `/api/v1/knowledge/documents/{document_id}/validate` | read | read | – | 60s |
+| `knowledge.delete` | `knowledge.document.delete` | DELETE `/api/v1/knowledge/documents/{document_id}` | write | **destructive** | **필요** | 30s |
+| `knowledge.vision_analyze` | `knowledge.vision.analyze` | POST `/api/v1/knowledge/vision/analyze` | write | external | – | 60s |
+| `office.capabilities` | `r3.office.surface.read` | GET `/api/v1/r3/office/capabilities` | read | read | – | 10s |
+| `office.xlsx.analyze` | `office.xlsx.analyze` | POST `/api/v1/xlsx/analyze` | read | read | – | 30s |
+| `office.docx.compare` | `office.docx.compare` | POST `/api/v1/docx/compare` | read | read | – | 45s |
+| `office.pptx.generate` | `office.pptx.generate` | POST `/api/v1/pptx/generate` | write | write | – | 60s |
+
+`office.*` 3종은 `r3-office/v1` 봉투(`{"capability", "ok", "adapter", "untrusted", "data"}`)로 응답하고 AGCore `RuntimeOfficeAdapter`가 이 라우트를 그대로 호출한다. `knowledge.delete`는 유일한 `destructive` 표면이므로 `approval_required=true`다(§5.4). `knowledge.vision_analyze`는 모델 제공자로 나가므로 `external`이며, 제공자가 없으면 `available=false`와 사유를 돌려주고 설명을 지어내지 않는다.
+
 **제외된 표면**: `/api/v1/settings/**` 16개 라우트(임베딩 설정, 검색 제공자 설정, v1 툴 전역 스위치, 관리자용 변환 다운로드). 관리자 SSO에 묶여 있고 Planner가 계획할 대상이 아니므로 매니페스트에서 의도적으로 제외하며, 테스트가 "제외된 라우트는 전부 `/settings/`" 임을 검증한다.
 
 ---
@@ -239,11 +271,11 @@ OfficeCapabilityAdapter (ABC)                 # AGPilot0005 app/workflow/office_
 
 ## 8. 검증과 드리프트 대응
 
-### 8.1 이 저장소 (단위 테스트 20개)
+### 8.1 이 저장소 (단위 테스트 21개)
 
 ```bash
-cd worktrees/r3/AGPilot0006
-/workspace/.venv-r2canvas/bin/python -m pytest tests/test_r3_capabilities.py -v
+cd worktrees/r3/agtools-int01
+PYTHONPATH=/workspace/runtmp/agtools-int01-deps /workspace/.venv-r2canvas/bin/python -m pytest tests/test_r3_capabilities.py -v
 ```
 
 | 항목 | 테스트 |
@@ -257,24 +289,18 @@ cd worktrees/r3/AGPilot0006
 | 라우트 진실(누락·미기술·중복 0) | `test_manifest_matches_declared_routes_exactly` |
 | 드리프트 탐지기 자체 검증 | `test_route_coverage_detects_drift` |
 | 관리자 표면 제외 규칙 | `test_admin_surfaces_are_excluded_on_purpose` |
-| 공통 Capability Interface 정합 | `test_shared_capability_interface_is_consistent` |
+| 공통 Capability Interface 정합(서비스·라우트 바인딩 일치) | `test_shared_capability_interface_is_consistent` |
+| INT-01: 5종 전부 실 라우트 보유(Mock 불필요) | `test_every_shared_capability_has_a_live_route_after_int01` |
 | v1 매니페스트 이름 포섭 | `test_agcore_v1_tool_manifest_names_are_a_subset` |
 
 ### 8.2 교차 저장소 검증 (WP-07 실제 구현 대조)
 
-`AGPilot0005 app/workflow/registry.py`의 실제 `UnifiedToolSpec`(`extra="forbid"`)으로 19개 항목을 생성하고 `UnifiedToolRegistry`에 등록해 충돌·중복 capability가 없음을 확인했다.
+`AGPilot0005 app/workflow/registry.py`의 실제 `UnifiedToolSpec`(`extra="forbid"`)으로 38개 항목을 생성하고 `UnifiedToolRegistry`에 등록해 충돌·중복 capability가 없음을 확인했다(INT-01 재검증, 2026-11-29).
 
 ```
-validated 19 AGTools specs against AGPilot0005 UnifiedToolSpec; registered without collision
-qualified: ['agtools.document.get', 'agtools.document.get_figure', 'agtools.document.get_figure_asset',
-            'agtools.document.get_manifest', 'agtools.document.get_outline', 'agtools.document.get_text',
-            'agtools.document.list_chunks', 'agtools.document.parse', 'agtools.document.read_chunk',
-            'agtools.document.read_section', 'agtools.document.search', 'agtools.document.status',
-            'agtools.docx.download', 'agtools.docx.from_markdown', 'agtools.docx.to_markdown',
-            'agtools.docx.to_markdown_upload', 'agtools.tools.manifest', 'agtools.web.fetch',
-            'agtools.web.search']
-approval gates: ['agtools.docx.from_markdown']
-by capability workspace.rag.search: ['agtools.document.search']
+validated 38 AGTools specs against AGCore UnifiedToolSpec; registered without collision
+gated: ['agtools.docx.from_markdown', 'agtools.knowledge.delete']
+capability collisions: {}
 ```
 
 (검증 시점의 AGPilot0005 `app/workflow/`는 같은 WO의 형제 작업에서 작성 중이었다. WP-07 필드·어휘가 바뀌면 이 절과 §3을 함께 갱신한다.)
@@ -290,7 +316,7 @@ by capability workspace.rag.search: ['agtools.document.search']
 1. **`external` + `read` 권한 조합 허용**(§3.3) — 현재 WP-07 규칙 때문에 읽기 전용 웹 검색이 `permission="write"`로 표기된다. Planner의 승인 정책이 과도하게 걸릴 수 있으므로 WP-07 검증 규칙 개정을 권고한다.
 2. **v1 매니페스트 드리프트**(§2.1) — `document.search`의 `top_k`/`max_snippet_chars`, `web.search`의 `limit` 1–25는 실제 라우트와 불일치한다. 어댑터 매핑으로 흡수 중이나, 후속 WO에서 `DEFAULT_TOOLS`를 교정해야 한다.
 3. **`workspace.rag.search` 범위** — AGTools 검색은 문서 1건 단위다. 워크스페이스 횡단 검색은 AGCore Workspace RAG가 담당하며, R3 Planner는 두 범위를 혼동하지 않아야 한다.
-4. **`office.*` 4종 공백** — R3 Acceptance Scenario B(엑셀 분석·PPT 생성·문서 비교)는 Mock 없이는 통과할 수 없다. Runtime 제공 계획은 별도 WO가 필요하다.
+4. **`office.*` 공백 — INT-01에서 해소** — R2.1 `ec158fe`의 `r3-office/v1` 라우트 3종을 매니페스트에 편입하고 공통 인터페이스를 `provided`로 올렸다. 다만 AGCore 쪽 `AGTOOLS_PROVIDED_CAPABILITIES`(`app/workflow/office_adapter.py`)는 아직 `{"workspace.rag.search"}`만 담고 있어, AGCore를 갱신하지 않으면 RuntimeOfficeAdapter가 `office.*` 3종을 여전히 미제공으로 보거나 `provided_capabilities`를 명시해야 한다. AGCore 후속 반영 항목이다.
 5. **WP-07 `description`** — 스펙에 이미 존재하므로 AGTools는 이를 채워 넣는다(§3.1). `bindings[].description`과 같은 문자열을 유지해 두 경로에서 같은 설명이 보이게 한다.
 
 ---
@@ -301,3 +327,4 @@ by capability workspace.rag.search: ['agtools.document.search']
 | --- | --- |
 | 2026-11-28 | 최초 작성. `r3-capability/v1`, 19개 capability, 라우트 진실 검증 포함 (WO-R3-PREDEV) |
 | 2026-11-28 | WP-07 실제 구현(`AGPilot0005 app/workflow/registry.py`)에 맞춰 정렬: 13필드, `permission`(read/write/admin), `side_effect`(none/read/write/external/destructive), `error_contract` 매핑, namespace `agtools`, capability 1:1 분리. 교차 저장소 등록 검증 추가 |
+| 2026-11-29 | INT-01: `ec158fe` + `98113bc` 통합. R2.1 `dk/v1`·`r3-office/v1` 라우트 19개를 편입해 38종이 되었고, 공통 Capability Interface 5종을 전부 `provided`로 갱신(`service`/`method`/`endpoint` 추가, `workspace.file.write`는 AGCore 응답). `agtools.dk_error/v1` 오류 계약 신설, `knowledge.delete`를 `destructive` + 승인 필요로 분류 |

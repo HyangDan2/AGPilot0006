@@ -99,18 +99,30 @@ def test_filters_use_wp07_dimensions():
     # WP-07 qualified_name is `namespace.name`, so a per-family namespace would double
     # the prefix (`agtools.document.document.search`). The family lives in `name` instead.
     assert {c["namespace"] for c in all_caps} == {"agtools"}
-    assert {c["name"].split(".")[0] for c in all_caps} == {"document", "docx", "web", "tools"}
+    # Every family here is deliberate: `knowledge`/`office` are the R2.1 dk/v1 and
+    # r3-office/v1 surfaces that INT-01 adopted into this manifest.
+    assert {c["name"].split(".")[0] for c in all_caps} == {"document", "docx", "web", "tools", "knowledge", "office"}
     assert all(f"agtools.{c['name']}" == f"agtools.{c['name']}" for c in all_caps)
     by_namespace = caps.find_capabilities(namespace="agtools")
     assert len(by_namespace) == len(all_caps)
     rag = caps.find_capabilities(capability="workspace.rag.search")
     assert [c["name"] for c in rag] == ["document.search"]
     writes = caps.find_capabilities(side_effect="write")
-    assert {c["name"] for c in writes} == {"document.parse", "docx.from_markdown"}
+    assert {c["name"] for c in writes} == {
+        "document.parse",
+        "docx.from_markdown",
+        "knowledge.upload",
+        "knowledge.create_from_blocks",
+        "knowledge.update",
+        "knowledge.rollback",
+        "office.pptx.generate",
+    }
     external = caps.find_capabilities(side_effect="external")
-    assert {c["name"] for c in external} == {"web.search", "web.fetch"}
+    assert {c["name"] for c in external} == {"web.search", "web.fetch", "knowledge.vision_analyze"}
+    destructive = caps.find_capabilities(side_effect="destructive")
+    assert {c["name"] for c in destructive} == {"knowledge.delete"}
     gated = caps.find_capabilities(approval_required=True)
-    assert [c["name"] for c in gated] == ["docx.from_markdown"]
+    assert {c["name"] for c in gated} == {"docx.from_markdown", "knowledge.delete"}
 
 
 def test_side_effect_and_approval_invariants():
@@ -214,15 +226,47 @@ def test_shared_capability_interface_is_consistent():
         "office.pptx.generate",
         "workspace.file.write",
     }
-    provided = {c["capability"] for c in caps.list_r3_capabilities()}
+    catalog = {c["name"]: c for c in caps.list_r3_capabilities()}
+    bindings = {b["name"]: b for b in caps.list_r3_capability_bindings()}
+    provided = {c["capability"] for c in catalog.values()}
     for item in interface:
         assert item["status"] in {"provided", "not_provided"}
-        if item["status"] == "provided":
-            assert item["provider"] in {c["name"] for c in caps.list_r3_capabilities()}
-            assert item["capability"] in provided
-        else:
+        assert item["service"] in {"agtools", "agcore"}
+        if item["status"] == "not_provided":
             assert item["provider"] is None
             assert item["capability"] not in provided
+            continue
+        # A provided capability names the service that answers it and the exact route,
+        # so a consumer never has to guess which service to point the R3 adapter at.
+        assert item["method"] in {"GET", "POST", "PUT", "PATCH", "DELETE"}
+        assert item["endpoint"].startswith("/api/v1/")
+        if item["service"] == "agtools":
+            assert item["capability"] in provided
+            spec = catalog[item["provider"]]
+            assert spec["capability"] == item["capability"]
+            binding = bindings[item["provider"]]
+            assert (binding["method"], binding["path"]) == (item["method"], item["endpoint"])
+        else:
+            # Served by another service: AGTools must not claim it in its own catalog.
+            assert item["provider"] not in catalog
+            assert item["capability"] not in provided
+
+
+def test_every_shared_capability_has_a_live_route_after_int01():
+    """INT-01: R2.1 + AGCore `8fbc0fd` closed all five, so no capability needs a Mock."""
+    interface = caps.capability_coverage()
+    assert [item["capability"] for item in interface if item["status"] != "provided"] == []
+    office = {item["capability"]: item for item in interface if item["capability"].startswith("office.")}
+    declared = {f"{r['method']} {r['path']}" for r in caps.collect_declared_routes()}
+    for item in office.values():
+        assert item["service"] == "agtools"
+        assert f"{item['method']} {item['endpoint']}" in declared
+    write = next(item for item in interface if item["capability"] == "workspace.file.write")
+    assert (write["service"], write["method"], write["endpoint"]) == (
+        "agcore",
+        "POST",
+        "/api/v1/workspace/files",
+    )
 
 
 def _agcore_v1_tool_names() -> set[str]:

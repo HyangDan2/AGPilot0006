@@ -106,8 +106,11 @@ SIDE_EFFECTS: Mapping[str, str] = {
     "none": "No interaction beyond the request itself.",
     "read": "Reads AGTools state (documents, chunks, figures, manifests).",
     "write": "Persists a document or a generated file inside AGTools storage.",
-    "external": "Leaves the AGTools boundary and calls a third-party endpoint (web search / web fetch).",
-    "destructive": "Deletes or irreversibly overwrites. AGTools exposes no such capability.",
+    "external": "Leaves the AGTools boundary and calls a third-party endpoint (web search / web fetch, vision model).",
+    "destructive": (
+        "Deletes stored state with no revision to roll back to. The only such capability is "
+        "``knowledge.delete`` (``DELETE dk/v1 documents``), which is approval-gated."
+    ),
 }
 
 #: ``UnifiedToolSpec.error_contract`` payloads (a mapping in WP-07, not an id).
@@ -141,47 +144,112 @@ ERROR_CONTRACTS: Mapping[str, Dict[str, Any]] = {
         "note": "POST /api/v1/documents answers 202; parse failures surface on the document status, not on the upload response.",
         "retryable": ["429", "502", "503"],
     },
+    "agtools.dk_error/v1": {
+        "id": "agtools.dk_error/v1",
+        "shape": {
+            "error": {
+                "code": "string",
+                "message": "string",
+                "detail": "object",
+                "retryable": "boolean",
+            }
+        },
+        "codes": {
+            "invalid_request": 400,
+            "document_not_found": 404,
+            "revision_not_found": 404,
+            "revision_conflict": 409,
+            "document_locked": 423,
+            "encrypted_document": 422,
+            "corrupt_content": 422,
+            "unsupported_format": 415,
+            "size_limit_exceeded": 413,
+            "page_limit_exceeded": 422,
+            "index_not_ready": 409,
+            "provider_unavailable": 503,
+            "read_not_supported": 405,
+            "write_not_supported": 405,
+            "integrity_mismatch": 422,
+            "permission_denied": 403,
+            "rate_limited": 429,
+            "contract_mismatch": 409,
+        },
+        "retryable": ["rate_limited", "provider_unavailable"],
+        "non_retryable": [
+            "invalid_request",
+            "document_not_found",
+            "revision_not_found",
+            "revision_conflict",
+            "unsupported_format",
+            "size_limit_exceeded",
+            "permission_denied",
+        ],
+        "note": "dk/v1 (`/api/v1/knowledge/*`): the failure body is always {\"error\": {...}}. A degraded search is a 200 with degraded=true and degradation_reason, never an error.",
+    },
 }
 
 #: R3 shared capability interface (AGCore R3 ``OFFICE_CAPABILITIES`` in
 #: ``app/workflow/office_adapter.py``) and how far AGTools satisfies it. Anything
 #: marked ``not_provided`` must be served by the R3 Mock adapter until a runtime
 #: provider exists.
+#:
+#: INT-01 revision: every one of the five capabilities now has a live route, so all
+#: five report ``provided``. Four are served by this service (``service == "agtools"``,
+#: ``provider`` names the catalog tool and ``method``/``endpoint`` the binding the R3
+#: runtime adapter calls). ``workspace.file.write`` is served by AGCore's R2.1
+#: ``r3-office/v1`` bridge (AGPilot0005 ``8fbc0fd``, ``POST /api/v1/workspace/files``);
+#: it stays ``provided`` here because the platform provides it, with
+#: ``service == "agcore"`` so a consumer points at the right service instead of this one.
 SHARED_CAPABILITY_INTERFACE: Tuple[Dict[str, Any], ...] = (
     {
         "capability": "workspace.rag.search",
         "status": "provided",
+        "service": "agtools",
         "provider": "document.search",
+        "method": "POST",
+        "endpoint": "/api/v1/documents/{id}/search",
         "runtime": "R2.1 hybrid retrieval (SQLite FTS5/BM25 + vector index, reciprocal-rank fusion)",
-        "note": "Scoped to a single parsed document. Cross-document workspace search is not provided by AGTools.",
+        "note": "Scoped to a single parsed document. Workspace-wide retrieval is AGCore's (POST /api/v1/knowledge/search).",
     },
     {
         "capability": "office.docx.compare",
-        "status": "not_provided",
-        "provider": None,
-        "runtime": None,
-        "note": "AGTools converts DOCX to Markdown but has no comparison capability; the R3 Mock adapter must supply it.",
+        "status": "provided",
+        "service": "agtools",
+        "provider": "office.docx.compare",
+        "method": "POST",
+        "endpoint": "/api/v1/docx/compare",
+        "runtime": "R2.1 r3-office/v1 bridge over the DOCX engine (paragraph- or run-level text comparison)",
+        "note": "Compares two stored DOCX revisions the caller owns; returns added/removed lines and a similarity ratio.",
     },
     {
         "capability": "office.xlsx.analyze",
-        "status": "not_provided",
-        "provider": None,
-        "runtime": None,
-        "note": "Spreadsheets are not an accepted upload type (PDF/DOCX/PPTX only).",
+        "status": "provided",
+        "service": "agtools",
+        "provider": "office.xlsx.analyze",
+        "method": "POST",
+        "endpoint": "/api/v1/xlsx/analyze",
+        "runtime": "R2.1 r3-office/v1 bridge over the XLSX engine (row/column counts, per-column summary statistics)",
+        "note": "Reads cached cell values; formulas are not recalculated. XLSX is an accepted dk/v1 upload type from R2.1 on.",
     },
     {
         "capability": "office.pptx.generate",
-        "status": "not_provided",
-        "provider": None,
-        "runtime": None,
-        "note": "PPTX is parse-only; rendering generates raster slide images, not editable decks.",
+        "status": "provided",
+        "service": "agtools",
+        "provider": "office.pptx.generate",
+        "method": "POST",
+        "endpoint": "/api/v1/pptx/generate",
+        "runtime": "R2.1 r3-office/v1 bridge (slide blocks to a stored PPTX document; template masters kept)",
+        "note": "Creates a new deck document in AGTools storage; a template's layouts and theme are preserved.",
     },
     {
         "capability": "workspace.file.write",
-        "status": "not_provided",
-        "provider": None,
-        "runtime": None,
-        "note": "docx.from_markdown writes a generated download file inside AGTools storage; it cannot write into a managed workspace.",
+        "status": "provided",
+        "service": "agcore",
+        "provider": "knowledge.r3_bridge.write_workspace_file",
+        "method": "POST",
+        "endpoint": "/api/v1/workspace/files",
+        "runtime": "AGCore R2.1 r3-office/v1 bridge (AGPilot0005 8fbc0fd) over the managed workspace runtime",
+        "note": "AGTools cannot write into a managed workspace; AGCore's bridge does, into a workspace the caller owns (overwrite defaults to false). Point the R3 adapter at AGCore for this capability.",
     },
 )
 
@@ -230,6 +298,95 @@ _STATUS_OUT = {
 
 _HTTP_ERROR = "agtools.http_error/v1"
 _PARSE_JOB_ERROR = "agtools.parse_job/v1"
+_DK_ERROR = "agtools.dk_error/v1"
+
+
+# --- dk/v1 and r3-office/v1 shapes (R2.1 `ec158fe`) ----------------------- #
+
+_DK_DOC_ID_IN = {
+    "document_id": {
+        "type": "string",
+        "minLength": 3,
+        "maxLength": 96,
+        "description": "Document id returned by POST /api/v1/knowledge/documents.",
+    }
+}
+
+_DK_REF_OUT = {
+    "type": "object",
+    "properties": {
+        "namespace": {
+            "type": "string",
+            "enum": ["agtools", "workspace", "session_attachment", "artifact", "external"],
+        },
+        "document_id": {"type": "string"},
+        "name": {"type": "string"},
+        "mime_type": {"type": "string"},
+        "revision": {"type": "integer"},
+        "content_hash": {"type": "string"},
+        "size_bytes": {"type": "integer"},
+        "status": {"type": "string", "enum": ["current", "superseded", "deleted"]},
+        "index_state": {"type": ["string", "null"], "enum": ["PENDING", "INDEXING", "READY", "STALE", "FAILED", None]},
+        "metadata": {"type": "object"},
+    },
+    "required": ["document_id", "name", "mime_type", "revision"],
+}
+
+_DK_BLOCK_IN = {
+    "type": "object",
+    "properties": {
+        "kind": {"type": "string", "enum": ["heading", "paragraph", "bullets", "table", "image", "page_break"]},
+        "text": {"type": "string"},
+        "level": {"type": "integer", "minimum": 1, "maximum": 9},
+        "bullets": {"type": "array", "items": {"type": "string"}},
+        "rows": {"type": "array", "items": {"type": "array"}},
+        "header_rows": {"type": "integer", "minimum": 0, "maximum": 5},
+        "image_base64": {"type": "string"},
+        "asset_id": {"type": "string"},
+        "width_cm": {"type": "number"},
+        "caption": {"type": "string"},
+    },
+    "required": ["kind"],
+}
+
+_DK_CREATE_OUT = {
+    "type": "object",
+    "properties": {
+        "contract_version": {"type": "string"},
+        "document": _DK_REF_OUT,
+        "created": {"type": "boolean"},
+        "warnings": {"type": "array", "items": {"type": "string"}},
+    },
+    "required": ["document"],
+}
+
+_DK_READ_OUT = {
+    "type": "object",
+    "properties": {
+        "contract_version": {"type": "string"},
+        "document": _DK_REF_OUT,
+        "mode": {"type": "string"},
+        "nodes": {"type": "array", "items": {"type": "object"}},
+        "citations": {"type": "array", "items": {"type": "object"}},
+        "truncated": {"type": "boolean"},
+        "next_cursor": {"type": ["string", "null"]},
+        "warnings": {"type": "array", "items": {"type": "string"}},
+        "stats": {"type": "object"},
+    },
+    "required": ["document", "nodes"],
+}
+
+_R3_OFFICE_OUT = {
+    "type": "object",
+    "properties": {
+        "capability": {"type": "string"},
+        "ok": {"type": "boolean", "const": True},
+        "adapter": {"type": "string", "const": "runtime"},
+        "untrusted": {"type": "boolean"},
+        "data": {"type": "object"},
+    },
+    "required": ["capability", "ok", "data"],
+}
 
 
 def _spec(
@@ -977,6 +1134,698 @@ _CATALOG: Tuple[Dict[str, Any], ...] = (
         method="GET",
         path="/api/v1/tools/manifest",
         request_body="none",
+        response_body="json",
+        document_scoped=False,
+    ),
+    # --------------------------------------------------------------------- #
+    # R2.1 `dk/v1` document knowledge surface and `r3-office/v1` office
+    # surface. Both arrived with `feat/r21-document-knowledge-engine`
+    # (`ec158fe`) and are described here by INT-01 so the R3 manifest stays
+    # route-true: every public route a planner can call is in this catalog.
+    # --------------------------------------------------------------------- #
+    _spec(
+        name="knowledge.manifest",
+        namespace="agtools",
+        capability="knowledge.contract.manifest",
+        permission="read",
+        side_effect="read",
+        timeout_seconds=10,
+        error_contract=_DK_ERROR,
+        approval_required=False,
+        description=(
+            "Read the dk/v1 knowledge manifest: accepted formats and their read/write depth, search modes, "
+            "vision availability and the enforced limits. Check it before planning a conversion or a search mode."
+        ),
+        input_schema={"type": "object", "properties": {}},
+        output_schema={
+            "type": "object",
+            "properties": {
+                "contract_version": {"type": "string"},
+                "contracts_accepted": {"type": "array", "items": {"type": "string"}},
+                "extensions": {"type": "array", "items": {"type": "string"}},
+                "service": {"type": "string"},
+                "build": {"type": "string"},
+                "generated_at": {"type": "string"},
+                "formats": {"type": "array", "items": {"type": "object"}},
+                "search": {"type": "object"},
+                "vision": {"type": "object"},
+                "limits": {"type": "object"},
+            },
+            "required": ["contract_version", "formats", "search", "vision", "limits"],
+        },
+        method="GET",
+        path="/api/v1/knowledge/manifest",
+        request_body="none",
+        response_body="json",
+        document_scoped=False,
+    ),
+    _spec(
+        name="knowledge.upload",
+        namespace="agtools",
+        capability="knowledge.document.store",
+        permission="write",
+        side_effect="write",
+        timeout_seconds=180,
+        error_contract=_DK_ERROR,
+        approval_required=False,
+        description=(
+            "Upload PDF, DOCX, XLSX, PPTX, TXT, CSV or an image (one file) into the dk/v1 store, index it and "
+            "return the revision-pinned document reference. The bytes stay in this service; the owner is taken from the caller."
+        ),
+        input_schema={
+            "type": "object",
+            "properties": {
+                "file": {"type": "string", "format": "binary", "description": "Document bytes (multipart/form-data)."},
+            },
+            "required": ["file"],
+        },
+        output_schema=_DK_CREATE_OUT,
+        method="POST",
+        path="/api/v1/knowledge/documents",
+        request_body="multipart/form-data",
+        response_body="json",
+        document_scoped=False,
+    ),
+    _spec(
+        name="knowledge.create_from_blocks",
+        namespace="agtools",
+        capability="knowledge.document.compose",
+        permission="write",
+        side_effect="write",
+        timeout_seconds=60,
+        error_contract=_DK_ERROR,
+        approval_required=False,
+        description=(
+            "Create a document from structured blocks (heading, paragraph, bullets, table, image, page_break) in a "
+            "chosen format instead of uploading bytes. An optional template_document_id keeps a template's styles."
+        ),
+        input_schema={
+            "type": "object",
+            "properties": {
+                "name": {"type": "string", "minLength": 1, "maxLength": 256},
+                "mime_type": {"type": "string", "description": "Target mime type (docx, pptx, xlsx, ...)."},
+                "blocks": {"type": "array", "items": _DK_BLOCK_IN},
+                "template_document_id": {"type": ["string", "null"]},
+                "metadata": {"type": "object"},
+                "overwrite_document_id": {"type": ["string", "null"]},
+            },
+            "required": ["name", "mime_type"],
+        },
+        output_schema=_DK_CREATE_OUT,
+        method="POST",
+        path="/api/v1/knowledge/documents/from-blocks",
+        request_body="json",
+        response_body="json",
+        document_scoped=False,
+    ),
+    _spec(
+        name="knowledge.list",
+        namespace="agtools",
+        capability="knowledge.document.list",
+        permission="read",
+        side_effect="read",
+        timeout_seconds=10,
+        error_contract=_DK_ERROR,
+        approval_required=False,
+        description=(
+            "List the documents visible to the caller (own tenant/owner only; an admin scope sees all) with their "
+            "current revision reference."
+        ),
+        input_schema={
+            "type": "object",
+            "properties": {"limit": {"type": "integer", "minimum": 1, "maximum": 500, "default": 100}},
+        },
+        output_schema={
+            "type": "object",
+            "properties": {
+                "contract_version": {"type": "string"},
+                "documents": {"type": "array", "items": _DK_REF_OUT},
+            },
+            "required": ["contract_version", "documents"],
+        },
+        method="GET",
+        path="/api/v1/knowledge/documents",
+        request_body="none",
+        response_body="json",
+        document_scoped=False,
+    ),
+    _spec(
+        name="knowledge.get",
+        namespace="agtools",
+        capability="knowledge.document.metadata.read",
+        permission="read",
+        side_effect="read",
+        timeout_seconds=10,
+        error_contract=_DK_ERROR,
+        approval_required=False,
+        description="Read one document reference (metadata, revision, content hash, index state) at the current or a pinned revision.",
+        input_schema={
+            "type": "object",
+            "properties": {
+                **_DK_DOC_ID_IN,
+                "revision": {"type": ["integer", "null"], "minimum": 0},
+            },
+            "required": ["document_id"],
+        },
+        output_schema={
+            "type": "object",
+            "properties": {"contract_version": {"type": "string"}, "document": _DK_REF_OUT},
+            "required": ["document", "document_id"],
+        },
+        method="GET",
+        path="/api/v1/knowledge/documents/{document_id}",
+        request_body="none",
+        response_body="json",
+        path_params={"document_id": "document_id"},
+    ),
+    _spec(
+        name="knowledge.download",
+        namespace="agtools",
+        capability="knowledge.document.download",
+        permission="read",
+        side_effect="read",
+        timeout_seconds=30,
+        error_contract=_DK_ERROR,
+        approval_required=False,
+        description="Download the stored bytes of a document revision (inline, with its own mime type).",
+        input_schema={
+            "type": "object",
+            "properties": {
+                **_DK_DOC_ID_IN,
+                "revision": {"type": ["integer", "null"], "minimum": 0},
+            },
+            "required": ["document_id"],
+        },
+        output_schema={"type": "string", "format": "binary", "description": "Document bytes in the revision's mime type."},
+        method="GET",
+        path="/api/v1/knowledge/documents/{document_id}/content",
+        request_body="none",
+        response_body="binary",
+        path_params={"document_id": "document_id"},
+    ),
+    _spec(
+        name="knowledge.read",
+        namespace="agtools",
+        capability="knowledge.document.read",
+        permission="read",
+        side_effect="read",
+        timeout_seconds=45,
+        error_contract=_DK_ERROR,
+        approval_required=False,
+        description=(
+            "Read a stored document through one of the read modes (full, outline, pages, section, sheet, slide, "
+            "excerpt) with citations and a bounded character/row budget instead of fetching the raw bytes."
+        ),
+        input_schema={
+            "type": "object",
+            "properties": {
+                **_DK_DOC_ID_IN,
+                "revision": {"type": ["integer", "null"], "minimum": 0},
+                "mode": {"type": "string", "enum": ["outline", "full", "pages", "section", "sheet", "slide", "excerpt"], "default": "full"},
+                "pages": {"type": "array", "items": {"type": "integer"}},
+                "slide": {"type": ["integer", "null"]},
+                "sheet": {"type": ["string", "null"]},
+                "range": {"type": ["string", "null"], "description": "Cell range for sheet mode."},
+                "section": {"type": ["string", "null"]},
+                "max_chars": {"type": "integer", "minimum": 256, "maximum": 400000, "default": 40000},
+                "max_rows": {"type": "integer", "minimum": 1, "maximum": 20000, "default": 500},
+                "include_tables": {"type": "boolean", "default": True},
+                "include_images": {"type": "boolean", "default": False},
+                "include_notes": {"type": "boolean", "default": True},
+                "cursor": {"type": ["string", "null"]},
+            },
+            "required": ["document_id"],
+        },
+        output_schema=_DK_READ_OUT,
+        method="POST",
+        path="/api/v1/knowledge/read",
+        request_body="json",
+        response_body="json",
+    ),
+    _spec(
+        name="knowledge.read_inline",
+        namespace="agtools",
+        capability="knowledge.document.read_inline",
+        permission="read",
+        side_effect="read",
+        timeout_seconds=45,
+        error_contract=_DK_ERROR,
+        approval_required=False,
+        description=(
+            "Read caller-supplied bytes (base64 workspace blob or session attachment) with the same read modes and "
+            "citations, without storing a second copy in AGTools."
+        ),
+        input_schema={
+            "type": "object",
+            "properties": {
+                "content_base64": {"type": "string"},
+                "name": {"type": "string", "minLength": 1, "maxLength": 512},
+                "mime_type": {"type": "string"},
+                "request": {"type": "object", "description": "A ReadRequest without an id: mode, pages, max_chars, ..."},
+            },
+            "required": ["content_base64", "name", "mime_type", "request"],
+        },
+        output_schema=_DK_READ_OUT,
+        method="POST",
+        path="/api/v1/knowledge/read-inline",
+        request_body="json",
+        response_body="json",
+        document_scoped=False,
+    ),
+    _spec(
+        name="knowledge.search",
+        namespace="agtools",
+        capability="knowledge.retrieval.search",
+        permission="read",
+        side_effect="read",
+        timeout_seconds=45,
+        error_contract=_DK_ERROR,
+        approval_required=False,
+        description=(
+            "Federated retrieval over the caller's dk/v1 store: keyword, vector or hybrid mode with metadata filters, "
+            "returning cited excerpts. A degraded mode is reported (degraded/degradation_reason), never faked."
+        ),
+        input_schema={
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "minLength": 1, "maxLength": 4000},
+                "mode": {"type": "string", "enum": ["keyword", "vector", "hybrid"], "default": "hybrid"},
+                "top_k": {"type": "integer", "minimum": 1, "maximum": 50, "default": 8},
+                "filters": {"type": "object"},
+                "document_ids": {"type": "array", "items": {"type": "string"}},
+                "allow_degraded": {"type": "boolean", "default": True},
+                "rerank": {"type": "boolean", "default": True},
+            },
+            "required": ["query"],
+        },
+        output_schema={
+            "type": "object",
+            "properties": {
+                "contract_version": {"type": "string"},
+                "query": {"type": "string"},
+                "mode_requested": {"type": "string"},
+                "mode_effective": {"type": "string"},
+                "degraded": {"type": "boolean"},
+                "degradation_reason": {"type": ["string", "null"]},
+                "provider_status": {"type": "object"},
+                "total_matches": {"type": "integer"},
+                "results": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "hit_id": {"type": "string"},
+                            "document": _DK_REF_OUT,
+                            "excerpt": {"type": "string"},
+                            "score": {"type": "number"},
+                            "matched_by": {"type": "array", "items": {"type": "string"}},
+                            "citation": {"type": ["object", "null"]},
+                        },
+                        "required": ["hit_id", "excerpt"],
+                    },
+                },
+            },
+            "required": ["query", "mode_effective", "degraded", "results"],
+        },
+        method="POST",
+        path="/api/v1/knowledge/search",
+        request_body="json",
+        response_body="json",
+        document_scoped=False,
+    ),
+    _spec(
+        name="knowledge.update",
+        namespace="agtools",
+        capability="knowledge.document.update",
+        permission="write",
+        side_effect="write",
+        timeout_seconds=60,
+        error_contract=_DK_ERROR,
+        approval_required=False,
+        description=(
+            "Apply structured edit operations (replace_text, insert/delete paragraph, set_cell, add_slide, ...) to a "
+            "document and store the result as a new revision. expected_revision makes the write optimistic-concurrency safe."
+        ),
+        input_schema={
+            "type": "object",
+            "properties": {
+                **_DK_DOC_ID_IN,
+                "expected_revision": {"type": ["integer", "null"], "minimum": 0},
+                "operations": {"type": "array", "items": {"type": "object"}, "minItems": 1, "maxItems": 200},
+                "dry_run": {"type": "boolean", "default": False},
+                "output_name": {"type": ["string", "null"], "maxLength": 256},
+            },
+            "required": ["document_id", "operations"],
+        },
+        output_schema={
+            "type": "object",
+            "properties": {
+                "contract_version": {"type": "string"},
+                "document": _DK_REF_OUT,
+                "previous_revision": {"type": "integer"},
+                "applied": {"type": "array", "items": {"type": "string"}},
+                "skipped": {"type": "array", "items": {"type": "string"}},
+                "dry_run": {"type": "boolean"},
+                "warnings": {"type": "array", "items": {"type": "string"}},
+                "diff_summary": {"type": "string"},
+            },
+            "required": ["document", "applied"],
+        },
+        method="POST",
+        path="/api/v1/knowledge/documents/{document_id}/update",
+        request_body="json",
+        response_body="json",
+        path_params={"document_id": "document_id"},
+    ),
+    _spec(
+        name="knowledge.revisions",
+        namespace="agtools",
+        capability="knowledge.document.revisions",
+        permission="read",
+        side_effect="read",
+        timeout_seconds=10,
+        error_contract=_DK_ERROR,
+        approval_required=False,
+        description="List the revision history of a document (current revision plus every stored revision with its hash and size).",
+        input_schema={"type": "object", "properties": dict(_DK_DOC_ID_IN), "required": ["document_id"]},
+        output_schema={
+            "type": "object",
+            "properties": {
+                "contract_version": {"type": "string"},
+                "document_id": {"type": "string"},
+                "current_revision": {"type": "integer"},
+                "revisions": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "revision": {"type": "integer"},
+                            "name": {"type": "string"},
+                            "content_hash": {"type": "string"},
+                            "size_bytes": {"type": "integer"},
+                            "created_at": {"type": "string"},
+                        },
+                        "required": ["revision", "content_hash"],
+                    },
+                },
+            },
+            "required": ["document_id", "current_revision", "revisions"],
+        },
+        method="GET",
+        path="/api/v1/knowledge/documents/{document_id}/revisions",
+        request_body="none",
+        response_body="json",
+        path_params={"document_id": "document_id"},
+    ),
+    _spec(
+        name="knowledge.rollback",
+        namespace="agtools",
+        capability="knowledge.document.rollback",
+        permission="write",
+        side_effect="write",
+        timeout_seconds=30,
+        error_contract=_DK_ERROR,
+        approval_required=False,
+        description=(
+            "Restore a stored revision as the new current revision. History is kept, so the revision that was current "
+            "before the rollback can be restored again; expected_revision guards against a concurrent edit."
+        ),
+        input_schema={
+            "type": "object",
+            "properties": {
+                **_DK_DOC_ID_IN,
+                "to_revision": {"type": "integer", "minimum": 1},
+                "expected_revision": {"type": ["integer", "null"], "minimum": 1},
+            },
+            "required": ["document_id", "to_revision"],
+        },
+        output_schema=_DK_CREATE_OUT,
+        method="POST",
+        path="/api/v1/knowledge/documents/{document_id}/rollback",
+        request_body="none",
+        response_body="json",
+        path_params={"document_id": "document_id"},
+    ),
+    _spec(
+        name="knowledge.validate",
+        namespace="agtools",
+        capability="knowledge.document.validate",
+        permission="read",
+        side_effect="read",
+        timeout_seconds=60,
+        error_contract=_DK_ERROR,
+        approval_required=False,
+        description=(
+            "Run the integrity checks on a stored revision (hash, container parts, structure) and report each check. "
+            "deep=false skips the expensive content pass."
+        ),
+        input_schema={
+            "type": "object",
+            "properties": {
+                **_DK_DOC_ID_IN,
+                "revision": {"type": ["integer", "null"], "minimum": 0},
+                "deep": {"type": "boolean", "default": True},
+            },
+            "required": ["document_id"],
+        },
+        output_schema={
+            "type": "object",
+            "properties": {
+                "contract_version": {"type": "string"},
+                "document": _DK_REF_OUT,
+                "ok": {"type": "boolean"},
+                "checks": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "name": {"type": "string"},
+                            "ok": {"type": "boolean"},
+                            "detail": {"type": "string"},
+                        },
+                        "required": ["name", "ok"],
+                    },
+                },
+                "errors": {"type": "array", "items": {"type": "object"}},
+            },
+            "required": ["document", "ok", "checks"],
+        },
+        method="POST",
+        path="/api/v1/knowledge/documents/{document_id}/validate",
+        request_body="json",
+        response_body="json",
+        path_params={"document_id": "document_id"},
+    ),
+    _spec(
+        name="knowledge.delete",
+        namespace="agtools",
+        capability="knowledge.document.delete",
+        permission="write",
+        side_effect="destructive",
+        timeout_seconds=30,
+        error_contract=_DK_ERROR,
+        approval_required=True,
+        description=(
+            "Delete a stored document and its revisions and index entries. There is no revision to roll back to "
+            "afterwards, so an R3 workflow must obtain human approval before calling this."
+        ),
+        input_schema={"type": "object", "properties": dict(_DK_DOC_ID_IN), "required": ["document_id"]},
+        output_schema={"type": "object", "properties": {}, "description": "204 No Content; the body is empty."},
+        method="DELETE",
+        path="/api/v1/knowledge/documents/{document_id}",
+        request_body="none",
+        response_body="none",
+        path_params={"document_id": "document_id"},
+    ),
+    _spec(
+        name="knowledge.vision_analyze",
+        namespace="agtools",
+        capability="knowledge.vision.analyze",
+        permission="write",
+        side_effect="external",
+        timeout_seconds=60,
+        error_contract=_DK_ERROR,
+        approval_required=False,
+        description=(
+            "Describe one image through the capability-driven vision engine (image_base64 plus an optional prompt). "
+            "When no vision provider is configured the answer is available=false with the reason, never an invented description."
+        ),
+        input_schema={
+            "type": "object",
+            "properties": {
+                "image_base64": {"type": "string"},
+                "mime_type": {"type": "string", "default": "image/png"},
+                "prompt": {"type": "string", "maxLength": 4000},
+            },
+            "required": ["image_base64"],
+        },
+        output_schema={
+            "type": "object",
+            "properties": {
+                "contract_version": {"type": "string"},
+                "available": {"type": "boolean"},
+                "text": {"type": "string"},
+                "engine": {"type": "string"},
+                "model": {"type": ["string", "null"]},
+                "capability_source": {"type": ["string", "null"]},
+                "error": {"type": ["string", "null"]},
+            },
+            "required": ["available", "engine"],
+        },
+        method="POST",
+        path="/api/v1/knowledge/vision/analyze",
+        request_body="json",
+        response_body="json",
+        document_scoped=False,
+    ),
+    _spec(
+        name="office.capabilities",
+        namespace="agtools",
+        capability="r3.office.surface.read",
+        permission="read",
+        side_effect="read",
+        timeout_seconds=10,
+        error_contract=_HTTP_ERROR,
+        approval_required=False,
+        description=(
+            "Read the r3-office/v1 surface: which of the three Office capabilities this service serves, with the "
+            "method and route of each, and which capabilities AGCore serves instead."
+        ),
+        input_schema={"type": "object", "properties": {}},
+        output_schema={
+            "type": "object",
+            "properties": {
+                "contract": {"type": "string"},
+                "service": {"type": "string"},
+                "capabilities": {"type": "array", "items": {"type": "object"}},
+                "elsewhere": {"type": "array", "items": {"type": "object"}},
+            },
+            "required": ["contract", "capabilities", "elsewhere"],
+        },
+        method="GET",
+        path="/api/v1/r3/office/capabilities",
+        request_body="none",
+        response_body="json",
+        document_scoped=False,
+    ),
+    _spec(
+        name="office.xlsx.analyze",
+        namespace="agtools",
+        capability="office.xlsx.analyze",
+        permission="read",
+        side_effect="read",
+        timeout_seconds=30,
+        error_contract=_HTTP_ERROR,
+        approval_required=False,
+        description=(
+            "Analyze a stored workbook the caller owns: row/column counts and per-column summary statistics for one "
+            "sheet. Cached cell values are read; formulas are not recalculated. Answers in the r3-office/v1 envelope."
+        ),
+        input_schema={
+            "type": "object",
+            "properties": {
+                "capability": {"type": "string", "const": "office.xlsx.analyze"},
+                "params": {
+                    "type": "object",
+                    "properties": {
+                        "file_ref": _DK_DOC_ID_IN["document_id"],
+                        "sheet": {"type": "string", "description": "Sheet name; defaults to the first sheet."},
+                        "operations": {"type": "array", "items": {"type": "string", "enum": ["summary"]}},
+                    },
+                    "required": ["file_ref"],
+                },
+            },
+            "required": ["params"],
+        },
+        output_schema=_R3_OFFICE_OUT,
+        method="POST",
+        path="/api/v1/xlsx/analyze",
+        request_body="json",
+        response_body="json",
+        document_scoped=True,
+    ),
+    _spec(
+        name="office.docx.compare",
+        namespace="agtools",
+        capability="office.docx.compare",
+        permission="read",
+        side_effect="read",
+        timeout_seconds=45,
+        error_contract=_HTTP_ERROR,
+        approval_required=False,
+        description=(
+            "Compare two stored DOCX revisions the caller owns at paragraph or run granularity: added and removed "
+            "lines plus a similarity ratio. Answers in the r3-office/v1 envelope."
+        ),
+        input_schema={
+            "type": "object",
+            "properties": {
+                "capability": {"type": "string", "const": "office.docx.compare"},
+                "params": {
+                    "type": "object",
+                    "properties": {
+                        "base_ref": _DK_DOC_ID_IN["document_id"],
+                        "target_ref": _DK_DOC_ID_IN["document_id"],
+                        "granularity": {"type": "string", "enum": ["paragraph", "run"], "default": "paragraph"},
+                    },
+                    "required": ["base_ref", "target_ref"],
+                },
+            },
+            "required": ["params"],
+        },
+        output_schema=_R3_OFFICE_OUT,
+        method="POST",
+        path="/api/v1/docx/compare",
+        request_body="json",
+        response_body="json",
+        document_scoped=True,
+    ),
+    _spec(
+        name="office.pptx.generate",
+        namespace="agtools",
+        capability="office.pptx.generate",
+        permission="write",
+        side_effect="write",
+        timeout_seconds=60,
+        error_contract=_HTTP_ERROR,
+        approval_required=False,
+        description=(
+            "Build a PPTX deck from slide blocks (title, bullets, body, table, image per slide) and store it as a "
+            "document. A template_ref keeps that deck's masters, layouts and theme. Answers in the r3-office/v1 envelope."
+        ),
+        input_schema={
+            "type": "object",
+            "properties": {
+                "capability": {"type": "string", "const": "office.pptx.generate"},
+                "params": {
+                    "type": "object",
+                    "properties": {
+                        "title": {"type": "string", "minLength": 1},
+                        "name": {"type": "string", "maxLength": 200},
+                        "slides": {
+                            "type": "array",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "title": {"type": "string"},
+                                    "bullets": {"type": "array", "items": {"type": "string"}},
+                                    "body": {"type": "string"},
+                                    "table": {"type": "array", "items": {"type": "array", "items": {"type": "string"}}},
+                                    "image_base64": {"type": "string"},
+                                },
+                            },
+                        },
+                        "template_ref": _DK_DOC_ID_IN["document_id"],
+                    },
+                    "required": ["title"],
+                },
+            },
+            "required": ["params"],
+        },
+        output_schema=_R3_OFFICE_OUT,
+        method="POST",
+        path="/api/v1/pptx/generate",
+        request_body="json",
         response_body="json",
         document_scoped=False,
     ),
