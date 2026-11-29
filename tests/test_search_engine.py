@@ -90,7 +90,7 @@ def test_track_a_web_search_fallback_cache_and_admin_api(tmp_path, monkeypatch):
 
     calls = []
 
-    def fake_call_provider(provider, query, limit, lang, cfg):
+    def fake_call_provider(provider, query, limit, lang, cfg, **kwargs):
         calls.append((provider, query))
         if provider == "duckduckgo":
             raise RuntimeError("simulated_429")
@@ -208,3 +208,36 @@ def test_track_a_web_search_fallback_cache_and_admin_api(tmp_path, monkeypatch):
         )
         assert r_budget.status_code == 200
         assert r_budget.json()["token_budget_applied"] == 120
+
+
+def test_a_cached_answer_is_still_charged_against_the_rate_limit(tmp_path, monkeypatch):
+    """WP-01: the shared TTL cache is not a way around the per-tenant RPM."""
+    monkeypatch.setattr(settings, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(settings, "DOCUMENTS_DIR", tmp_path / "documents")
+    monkeypatch.setattr(settings, "DATABASE_PATH", tmp_path / "metadata.sqlite3")
+    web_search._rate_buckets.clear()
+    init_db()
+    web_search.save_settings(
+        enabled=True, public_enabled=True,
+        primary_provider="duckduckgo", fallback_provider="wikipedia", searxng_url="",
+        cache_ttl_seconds=600, public_rpm=2, admin_rpm=20, timeout_seconds=5.0,
+    )
+    calls = []
+
+    def fake_call_provider(provider, query, limit, lang, cfg, **kwargs):
+        calls.append(provider)
+        return [{"title": "SQLite FTS5", "url": "https://en.wikipedia.org/?curid=1",
+                 "snippet": "FTS5 is an SQLite module.", "source": "wikipedia-en"}]
+
+    monkeypatch.setattr(web_search, "_call_provider", fake_call_provider)
+    audit = {"tenant_id": "public_tenant", "owner_id": "anon"}
+
+    first = web_search.search(query="SQLite FTS5", limit=3, **audit)
+    assert first["cache_hit"] is False and calls == ["duckduckgo"]
+
+    # Answered from the cache - and still counted, so the third call is limited.
+    second = web_search.search(query="SQLite FTS5", limit=3, **audit)
+    assert second["cache_hit"] is True and calls == ["duckduckgo"]
+    with pytest.raises(RuntimeError) as excinfo:
+        web_search.search(query="SQLite FTS5", limit=3, **audit)
+    assert str(excinfo.value) == "rate_limited"

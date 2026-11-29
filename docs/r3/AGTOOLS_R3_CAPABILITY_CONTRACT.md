@@ -330,3 +330,18 @@ capability collisions: {}
 | 2026-11-28 | 최초 작성. `r3-capability/v1`, 19개 capability, 라우트 진실 검증 포함 (WO-R3-PREDEV) |
 | 2026-11-28 | WP-07 실제 구현(`AGPilot0005 app/workflow/registry.py`)에 맞춰 정렬: 13필드, `permission`(read/write/admin), `side_effect`(none/read/write/external/destructive), `error_contract` 매핑, namespace `agtools`, capability 1:1 분리. 교차 저장소 등록 검증 추가 |
 | 2026-11-29 | INT-01: `ec158fe` + `98113bc` 통합. R2.1 `dk/v1`·`r3-office/v1` 라우트 19개를 편입해 38종이 되었고, 공통 Capability Interface 5종을 전부 `provided`로 갱신(`service`/`method`/`endpoint` 추가, `workspace.file.write`는 AGCore 응답). `agtools.dk_error/v1` 오류 계약 신설, `knowledge.delete`를 `destructive` + 승인 필요로 분류 |
+| 2026-11-29 | WP-01(WO-INT-02): 잔존 결함 종결 — `test_root_page` 기대값을 AGTools 콘솔 계약(4a28962)에 맞춤, 웹 검색 provider 더블 시그니처 교정, 캐시가 공개 테넌트 RPM을 우회하던 제품 결함 수정. 전체 스위트 `140 passed, 0 failed` |
+
+---
+
+## 11. WP-01 잔존 결함 종결 (2026-11-29)
+
+`integration/r3-handoff-candidate`의 기존 실패 2건과 그 교정 중 드러난 결함 1건.
+
+| 항목 | 분류 | 원인 | 조치 |
+| --- | --- | --- | --- |
+| `tests/test_api.py::test_root_page` | 테스트 기대값 노후 | `4a28962`가 콘솔 제목을 `문서 색인 관리 · HD2Lab`에서 `AGTools · HD2Lab`(색인 작업 큐 뷰)로 바꿨는데 테스트는 옛 문구를 그대로 단언 | 제품 결함 아님. 현재 콘솔 계약(큐 뷰 `data-view="queue"`, `최근 색인 작업`, `admin-assets/indexing-console.js`)을 단언하도록 교정 |
+| `tests/test_search_engine.py::test_track_a_web_search_fallback_cache_and_admin_api` | 테스트 픽스처 결함 | `_call_provider` 대역이 `category`/`time_range`/`max_snippet_chars` 키워드 인자 도입 이전 시그니처라 두 provider 모두 `TypeError` → 엔드포인트 502 | 대역이 `**kwargs`를 받도록 교정 |
+| 위 교정으로 드러난 제품 결함 | **제품 결함** | 공유 TTL 캐시를 테넌트 RPM 검사보다 먼저 읽어, 공개 테넌트가 캐시된 답 1건으로 한도 없이 검색 가능 | `search()`에서 `_check_rate_limit`를 캐시 조회 **앞**으로 이동(캐시 적중도 카운트). 회귀 테스트 `test_a_cached_answer_is_still_charged_against_the_rate_limit` 추가 |
+
+검증 환경은 `docs/r3/DEPENDENCY_LOCK.txt`에 고정했다. 전체 스위트: `python -m pytest -q` → **140 passed**.

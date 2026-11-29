@@ -576,6 +576,15 @@ def search(
     if tenant_id == "public_tenant" and not cfg["public_enabled"]:
         raise PermissionError("Web search is disabled for public tenant")
 
+    # A cache hit is still a search for an anonymous caller: the per-tenant rate limit is
+    # charged *before* the shared TTL cache is read.  Otherwise a public caller could run an
+    # unlimited number of searches off one cached answer, which is exactly what the public
+    # RPM exists to prevent.
+    rpm = cfg["public_rpm"] if tenant_id == "public_tenant" else cfg["admin_rpm"]
+    bucket_key = f"{tenant_id}:{owner_id}"
+    if not _check_rate_limit(bucket_key, rpm):
+        raise RuntimeError("rate_limited")
+
     key = _cache_key(clean_query, limit, lang, cfg["primary_provider"], category, time_range, max_snippet_chars)
     if not bypass_cache and cfg["cache_ttl_seconds"] > 0:
         cached = _read_cache(key)
@@ -605,11 +614,6 @@ def search(
                 "results": cached_results,
                 "meta": _evaluate_search_quality(cached_results, category, time_range),
             }
-
-    rpm = cfg["public_rpm"] if tenant_id == "public_tenant" else cfg["admin_rpm"]
-    bucket_key = f"{tenant_id}:{owner_id}"
-    if not _check_rate_limit(bucket_key, rpm):
-        raise RuntimeError("rate_limited")
 
     primary = cfg["primary_provider"]
     fallback = cfg["fallback_provider"]

@@ -28,7 +28,11 @@ def test_root_page(client):
     response = client.get("/")
     assert response.status_code == 200
     assert "HD2Lab" in response.text
-    assert "문서 색인 관리" in response.text
+    # 4a28962 renamed the console from "문서 색인 관리" to the AGTools admin shell; the
+    # queue view is what the root page opens on, and it must still be the console.
+    assert "색인 작업" in response.text
+    assert 'data-view="queue"' in response.text
+    assert "최근 색인 작업" in response.text
     assert client.get("/admin-assets/indexing-console.js").status_code == 200
 
 def test_upload_and_pipeline(client):
