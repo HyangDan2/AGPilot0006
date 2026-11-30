@@ -187,6 +187,7 @@ def read_pdf(path: Path, ref: DocumentRef, request: ReadRequest) -> ReadResponse
             page_nodes, page_citations, page_warnings = _extract_page(
                 document, page, page_number, ref, request, text_offset=offset
             )
+            _stamp_page_identity(page_nodes, page, page_number)
             page_chars = sum(_node_chars(node) for node in page_nodes)
             if page_chars and consumed + page_chars > request.max_chars:
                 page_nodes, page_citations, emitted = _clip_page_nodes(
@@ -400,6 +401,31 @@ def _extract_tables(page, page_number: int) -> List[DocNode]:
             )
         )
     return nodes
+
+
+
+def _printed_label(page) -> Optional[str]:
+    """The document's own page label (PDF /PageLabels), or None when it is not defined.
+
+    WO-UAT-01: the physical page number is never assumed to equal the printed page number.
+    """
+    try:
+        label = page.get_label()
+    except Exception:  # pragma: no cover - older PyMuPDF / damaged label tree
+        return None
+    label = (label or "").strip()
+    return label or None
+
+
+def _stamp_page_identity(nodes: List[DocNode], page, page_number: int) -> None:
+    identity = {
+        "pdf_page_index": page_number - 1,
+        "pdf_page_number": page_number,
+        "printed_page_label": _printed_label(page),
+    }
+    for node in nodes:
+        node.meta.update(identity)
+        _stamp_page_identity(node.children, page, page_number)
 
 
 def _extract_images(document, page, page_number: int, ref: DocumentRef) -> List[DocNode]:
