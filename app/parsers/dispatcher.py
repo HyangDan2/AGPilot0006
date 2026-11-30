@@ -3,12 +3,17 @@ from app.parsers.base import BaseParser
 from app.parsers.pdf_parser import PDFParser
 from app.parsers.docx_parser import DOCXParser
 from app.parsers.pptx_parser import PPTXParser
+from app.parsers.sheet_image_parsers import ImageParser, XLSXParser
 
 class ParserDispatcher:
     _parsers: Dict[str, BaseParser] = {
         "pdf": PDFParser(),
         "docx": DOCXParser(),
         "pptx": PPTXParser(),
+        "xlsx": XLSXParser(),
+        "png": ImageParser("png", "image/png"),
+        "jpeg": ImageParser("jpeg", "image/jpeg"),
+        "webp": ImageParser("webp", "image/webp"),
     }
 
     @classmethod

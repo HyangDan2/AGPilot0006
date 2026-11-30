@@ -18,7 +18,13 @@ SUPPORTED_TYPES = {
     "pdf": "application/pdf",
     "docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
     "pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+    # WO-INT-03 FIX-03: spreadsheet and image session attachments
+    "xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    "png": "image/png",
+    "jpeg": "image/jpeg",
+    "webp": "image/webp",
 }
+MAX_IMAGE_BYTES = 20 * 1024 * 1024
 
 SAFE_ID_REGEX = re.compile(r"^[a-zA-Z0-9_\-]+$")
 
@@ -51,6 +57,10 @@ def validate_file_format_and_extension(filename: str, content: bytes) -> str:
             "pdf": ["pdf"],
             "docx": ["docx"],
             "pptx": ["pptx"],
+            "xlsx": ["xlsx"],
+            "png": ["png"],
+            "jpeg": ["jpg", "jpeg"],
+            "webp": ["webp"],
         }
         valid_exts = expected_types.get(doc_type, [])
         if ext not in valid_exts and ext != "bin":
@@ -73,6 +83,20 @@ def validate_file_magic_bytes(content: bytes) -> str:
             detail="File is too small or empty to be a valid document."
         )
 
+    # 0. Images (FIX-03): PNG, JPEG, WEBP by signature, with their own size ceiling
+    image_kind = None
+    if content.startswith(b"\x89PNG\r\n\x1a\n"):
+        image_kind = "png"
+    elif content.startswith(b"\xff\xd8\xff"):
+        image_kind = "jpeg"
+    elif content[:4] == b"RIFF" and content[8:12] == b"WEBP":
+        image_kind = "webp"
+    if image_kind:
+        if len(content) > MAX_IMAGE_BYTES:
+            raise HTTPException(status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                                detail="Image attachments are limited to 20 MB.")
+        return image_kind
+
     # 1. PDF Check
     if content.startswith(MAGIC_PDF):
         # Check for encrypted or damaged PDF header
@@ -86,7 +110,7 @@ def validate_file_magic_bytes(content: bytes) -> str:
 
     raise HTTPException(
         status_code=status.HTTP_400_BAD_REQUEST,
-        detail="Unsupported or invalid file signature. Only PDF, DOCX, and PPTX are supported."
+        detail="Unsupported or invalid file signature. Supported: PDF, DOCX, PPTX, XLSX, PNG, JPEG, WEBP."
     )
 
 def _inspect_openxml_package(content: bytes) -> str:
@@ -95,6 +119,7 @@ def _inspect_openxml_package(content: bytes) -> str:
         with zipfile.ZipFile(io.BytesIO(content)) as zf:
             has_word_dir = False
             has_ppt_dir = False
+            has_xl_dir = False
             has_macros = False
 
             for info in zf.infolist():
@@ -107,6 +132,8 @@ def _inspect_openxml_package(content: bytes) -> str:
                     has_word_dir = True
                 elif fname.startswith("ppt/"):
                     has_ppt_dir = True
+                elif fname.startswith("xl/"):
+                    has_xl_dir = True
 
             if has_macros:
                 raise HTTPException(
@@ -118,10 +145,12 @@ def _inspect_openxml_package(content: bytes) -> str:
                 return "docx"
             elif has_ppt_dir:
                 return "pptx"
+            elif has_xl_dir:
+                return "xlsx"
             else:
                 raise HTTPException(
                     status_code=status.HTTP_400_BAD_REQUEST,
-                    detail="Valid ZIP archive detected, but neither DOCX nor PPTX OpenXML structure found."
+                    detail="Valid ZIP archive detected, but no DOCX, PPTX or XLSX OpenXML structure found."
                 )
 
     except zipfile.BadZipFile:

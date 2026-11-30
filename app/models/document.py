@@ -2,7 +2,7 @@ from typing import Optional, List, Dict, Any, Literal
 from pydantic import BaseModel, Field
 
 class SourceLocation(BaseModel):
-    type: Literal["pdf", "docx", "pptx", "unknown"]
+    type: Literal["pdf", "docx", "pptx", "xlsx", "image", "unknown"]
     page: Optional[int] = None
     slide: Optional[int] = None
     slide_start: Optional[int] = None

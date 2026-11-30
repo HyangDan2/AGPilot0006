@@ -16,6 +16,7 @@ from app.config import settings
 from app.core.auth import CallerContext, get_current_caller
 from app.core.http_headers import content_disposition
 from app.core.resource_limits import read_upload_stream_safely
+from app.knowledge.legacy_bridge import merge_ranked, search_legacy
 from app.knowledge.contracts import (
     CONTRACT_VERSION,
     CreateRequest,
@@ -193,6 +194,14 @@ def search(
                 allowed.append(hit)
         response.results = allowed
         response.total_matches = len(allowed)
+    # FIX-01 / QP-15: the caller's own uploads (session attachments) live in the legacy store.
+    legacy_hits, legacy_warnings = search_legacy(request, caller)
+    if legacy_hits:
+        response.results = merge_ranked(response.results, legacy_hits, request.top_k)
+        response.total_matches = len(response.results)
+    for warning in legacy_warnings:
+        if warning not in response.warnings:
+            response.warnings.append(warning)
     return response
 
 
@@ -306,6 +315,97 @@ def read_inline(
         metadata=_owner_metadata(caller),
     )
     return service.read_bytes(data, ref, body.request)
+
+
+MAX_VISION_INPUT_BYTES = 25 * 1024 * 1024
+
+
+def _render_for_vision(data: bytes, mime_type: str, page: Optional[int], region) -> tuple:
+    """PDF page -> PNG (144 dpi) or an image as-is, then an optional fractional crop.
+
+    Returns (png_or_image_bytes, out_mime, page_identity). Only the requested page is rendered.
+    """
+    import io
+
+    from PIL import Image
+
+    identity = {}
+    if mime_type == "application/pdf":
+        import pymupdf as fitz
+
+        try:
+            document = fitz.open(stream=data, filetype="pdf")
+        except Exception as exc:
+            raise KnowledgeError(KnowledgeErrorCode.CORRUPT_CONTENT, "the PDF cannot be opened") from exc
+        try:
+            if document.needs_pass:
+                raise KnowledgeError(KnowledgeErrorCode.ENCRYPTED_DOCUMENT, "encrypted PDF")
+            number = int(page or 1)
+            if number < 1 or number > document.page_count:
+                raise KnowledgeError(KnowledgeErrorCode.INVALID_REQUEST, "page outside the document",
+                                     detail={"page": number, "total": document.page_count})
+            target = document.load_page(number - 1)
+            label = (target.get_label() or "").strip() or None
+            identity = {"pdf_page_index": number - 1, "pdf_page_number": number, "printed_page_label": label}
+            image_bytes, out_mime = target.get_pixmap(dpi=144).tobytes("png"), "image/png"
+        finally:
+            document.close()
+    elif mime_type.startswith("image/"):
+        image_bytes, out_mime = data, mime_type
+    else:
+        raise KnowledgeError(KnowledgeErrorCode.UNSUPPORTED_FORMAT, "vision reads PDF pages and images")
+    if region:
+        try:
+            x0, y0, x1, y1 = (float(v) for v in region)
+            if not (0 <= x0 < x1 <= 1 and 0 <= y0 < y1 <= 1):
+                raise ValueError
+        except (TypeError, ValueError):
+            raise KnowledgeError(KnowledgeErrorCode.INVALID_REQUEST, "region is [x0, y0, x1, y1] fractions 0..1") from None
+        picture = Image.open(io.BytesIO(image_bytes))
+        width, height = picture.size
+        cropped = picture.crop((int(x0 * width), int(y0 * height), int(x1 * width), int(y1 * height)))
+        buffer = io.BytesIO()
+        cropped.convert("RGB").save(buffer, format="PNG")
+        image_bytes, out_mime = buffer.getvalue(), "image/png"
+        identity["region"] = [x0, y0, x1, y1]
+    return image_bytes, out_mime, identity
+
+
+@router.post("/vision/analyze-page")
+def vision_analyze_page(
+    body: dict,
+    caller: CallerContext = Depends(get_current_caller),
+    service: KnowledgeService = Depends(get_service),
+):
+    """WO-UAT-01 WP-06: one PDF page (rendered) or one image, optionally cropped, through the
+    capability-driven vision engine. Nothing is stored. Unavailable vision is reported, never
+    replaced by an invented description."""
+
+    import base64 as _base64
+
+    content = body.get("content_base64")
+    if not isinstance(content, str) or not content:
+        raise KnowledgeError(KnowledgeErrorCode.INVALID_REQUEST, "content_base64 required")
+    try:
+        data = _base64.b64decode(content.split(",", 1)[-1])
+    except Exception as exc:
+        raise KnowledgeError(KnowledgeErrorCode.INVALID_REQUEST, "invalid content_base64") from exc
+    if len(data) > MAX_VISION_INPUT_BYTES:
+        raise KnowledgeError(KnowledgeErrorCode.SIZE_LIMIT_EXCEEDED, "input too large for vision")
+    mime = str(body.get("mime_type") or "application/octet-stream")
+    image, out_mime, identity = _render_for_vision(data, mime, body.get("page"), body.get("region"))
+    result = service.vision.analyze(image, out_mime, str(body.get("prompt") or ""))
+    return {
+        "contract_version": CONTRACT_VERSION,
+        "available": result.available,
+        "analysed": bool(result.available and result.text),
+        "text": result.text,
+        "engine": result.engine,
+        "model": result.model,
+        "capability_source": result.capability_source,
+        "error": result.error,
+        "source": identity,
+    }
 
 
 @router.post("/vision/analyze")
