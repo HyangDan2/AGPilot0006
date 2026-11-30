@@ -16,6 +16,7 @@ from app.config import settings
 from app.core.auth import CallerContext, get_current_caller
 from app.core.http_headers import content_disposition
 from app.core.resource_limits import read_upload_stream_safely
+from app.knowledge.legacy_bridge import merge_ranked, search_legacy
 from app.knowledge.contracts import (
     CONTRACT_VERSION,
     CreateRequest,
@@ -193,6 +194,14 @@ def search(
                 allowed.append(hit)
         response.results = allowed
         response.total_matches = len(allowed)
+    # FIX-01 / QP-15: the caller's own uploads (session attachments) live in the legacy store.
+    legacy_hits, legacy_warnings = search_legacy(request, caller)
+    if legacy_hits:
+        response.results = merge_ranked(response.results, legacy_hits, request.top_k)
+        response.total_matches = len(response.results)
+    for warning in legacy_warnings:
+        if warning not in response.warnings:
+            response.warnings.append(warning)
     return response
 
 
