@@ -118,7 +118,9 @@ def test_filters_use_wp07_dimensions():
         "office.pptx.generate",
     }
     external = caps.find_capabilities(side_effect="external")
-    assert {c["name"] for c in external} == {"web.search", "web.fetch", "knowledge.vision_analyze"}
+    assert {c["name"] for c in external} == {
+        "web.search", "web.fetch", "knowledge.vision_analyze", "knowledge.vision_analyze_page",  # WO-UAT-01 WP-06
+    }
     destructive = caps.find_capabilities(side_effect="destructive")
     assert {c["name"] for c in destructive} == {"knowledge.delete"}
     gated = caps.find_capabilities(approval_required=True)

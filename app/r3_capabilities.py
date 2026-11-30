@@ -1679,6 +1679,53 @@ _CATALOG: Tuple[Dict[str, Any], ...] = (
         document_scoped=False,
     ),
     _spec(
+        name="knowledge.vision_analyze_page",
+        namespace="agtools",
+        capability="knowledge.vision.analyze_page",
+        permission="write",
+        side_effect="external",
+        timeout_seconds=60,
+        error_contract=_DK_ERROR,
+        approval_required=False,
+        description=(
+            "Render one PDF page (or take one image), optionally crop a fractional region, and describe it through the "
+            "capability-driven vision engine. Returns the page identity; analysed=false with the reason when vision is "
+            "unavailable, never an invented description. Nothing is stored (WO-UAT-01 WP-06)."
+        ),
+        input_schema={
+            "type": "object",
+            "properties": {
+                "name": {"type": "string"},
+                "content_base64": {"type": "string"},
+                "mime_type": {"type": "string"},
+                "page": {"type": ["integer", "null"], "minimum": 1},
+                "region": {"type": ["array", "null"], "items": {"type": "number"}, "minItems": 4, "maxItems": 4},
+                "prompt": {"type": "string", "maxLength": 4000},
+            },
+            "required": ["content_base64", "mime_type"],
+        },
+        output_schema={
+            "type": "object",
+            "properties": {
+                "contract_version": {"type": "string"},
+                "available": {"type": "boolean"},
+                "analysed": {"type": "boolean"},
+                "text": {"type": "string"},
+                "engine": {"type": "string"},
+                "model": {"type": ["string", "null"]},
+                "capability_source": {"type": ["string", "null"]},
+                "error": {"type": ["string", "null"]},
+                "source": {"type": "object"},
+            },
+            "required": ["available", "analysed", "engine"],
+        },
+        method="POST",
+        path="/api/v1/knowledge/vision/analyze-page",
+        request_body="json",
+        response_body="json",
+        document_scoped=False,
+    ),
+    _spec(
         name="office.capabilities",
         namespace="agtools",
         capability="r3.office.surface.read",
