@@ -323,11 +323,18 @@ def create_pptx(
     *,
     template: Optional[Path] = None,
     metadata: Optional[Dict[str, Any]] = None,
+    template_mode: str = "whole",
 ) -> bytes:
     from pptx import Presentation
     from pptx.util import Inches
 
     presentation = Presentation(str(template)) if template else Presentation()
+    if template and template_mode == "styles":
+        # Keep masters, layouts and theme; remove the template's own slides.
+        slide_list = presentation.slides._sldIdLst
+        for slide_id in list(slide_list):
+            presentation.part.drop_rel(slide_id.rId)
+            slide_list.remove(slide_id)
     if metadata:
         _apply_metadata(presentation, metadata)
     if template:

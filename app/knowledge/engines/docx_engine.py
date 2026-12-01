@@ -313,11 +313,18 @@ def create_docx(
     template: Optional[Path] = None,
     assets: Optional[Dict[str, bytes]] = None,
     metadata: Optional[Dict[str, Any]] = None,
+    template_mode: str = "whole",
 ) -> bytes:
     from docx import Document
     from docx.shared import Cm
 
     document = Document(str(template)) if template else Document()
+    if template and template_mode == "styles":
+        # Keep styles, numbering, theme and section settings (page, header, footer); drop the body.
+        body = document.element.body
+        for child in list(body.iterchildren()):
+            if child.tag.rsplit("}", 1)[-1] != "sectPr":
+                body.remove(child)
     if metadata:
         _apply_metadata(document, metadata)
     for block in blocks:

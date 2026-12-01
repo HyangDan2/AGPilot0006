@@ -21,7 +21,7 @@ import mimetypes
 import re
 from datetime import datetime, timezone
 from enum import Enum
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
@@ -592,6 +592,10 @@ class CreateRequest(_Strict):
     mime_type: str
     blocks: List[ContentBlock] = Field(default_factory=list)
     template_document_id: Optional[str] = None
+    # WO-PRERELEASE-01 WP-12: "whole" keeps the template's content (R3 office.pptx.generate);
+    # "styles" keeps styles, theme, masters, layouts and headers/footers but none of its content
+    # (a user's example document must not leak its text into a new document).
+    template_mode: Literal["whole", "styles"] = "whole"
     metadata: Dict[str, Any] = Field(default_factory=dict)
     overwrite_document_id: Optional[str] = None
 
