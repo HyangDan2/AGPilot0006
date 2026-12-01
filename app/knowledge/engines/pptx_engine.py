@@ -336,18 +336,29 @@ def create_pptx(
     layout = _layout(presentation, None)
     slide = presentation.slides.add_slide(layout) if layout is not None else None
     cursor_top = Inches(1.6)
+    used = False  # WO-R3.1 WO-02: whether the current slide already holds content
     for block in blocks:
+        if block.kind.value == "heading" and block.level <= 1 and slide is not None and used:
+            # A new top-level heading starts the next slide. Before, it overwrote the current
+            # slide's title, so "R3.1 개요" + "다음 단계" produced one slide titled "다음 단계".
+            layout = _layout(presentation, None)
+            slide = presentation.slides.add_slide(layout) if layout is not None else None
+            cursor_top = Inches(1.6)
+            used = False
+        if block.kind.value != "page_break":
+            used = True
         if block.kind.value == "page_break":
             # A page break starts the next slide; this is how a multi-slide spec keeps one
             # logical slide per page instead of piling everything onto the first slide.
             layout = _layout(presentation, None)
             slide = presentation.slides.add_slide(layout) if layout is not None else None
             cursor_top = Inches(1.6)
+            used = False
             continue
         if block.kind.value == "heading":
             if slide is None:
                 slide = presentation.slides.add_slide(_layout(presentation, None))
-            if slide.shapes.title is not None:
+            if block.level <= 1 and slide.shapes.title is not None and not slide.shapes.title.text_frame.text:
                 slide.shapes.title.text = block.text
             else:
                 box = slide.shapes.add_textbox(Inches(0.6), cursor_top, Inches(8.8), Inches(0.8))
