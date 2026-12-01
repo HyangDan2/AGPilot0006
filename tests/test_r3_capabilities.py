@@ -101,7 +101,8 @@ def test_filters_use_wp07_dimensions():
     assert {c["namespace"] for c in all_caps} == {"agtools"}
     # Every family here is deliberate: `knowledge`/`office` are the R2.1 dk/v1 and
     # r3-office/v1 surfaces that INT-01 adopted into this manifest.
-    assert {c["name"].split(".")[0] for c in all_caps} == {"document", "docx", "web", "tools", "knowledge", "office"}
+    # `render` (WO-PRERELEASE-01 WP-09): read-only previews and PDF export for the Artifact Viewer.
+    assert {c["name"].split(".")[0] for c in all_caps} == {"document", "docx", "web", "tools", "knowledge", "office", "render"}
     assert all(f"agtools.{c['name']}" == f"agtools.{c['name']}" for c in all_caps)
     by_namespace = caps.find_capabilities(namespace="agtools")
     assert len(by_namespace) == len(all_caps)
