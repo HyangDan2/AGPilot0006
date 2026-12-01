@@ -91,6 +91,7 @@ def test_markdown_pdf_is_a_real_pdf_with_korean_text():
         fonts = {font[3] for page in document for font in page.get_fonts()}
     assert "분석 보고서" in text and "1,250건/분" in text and "120ms" in text
     assert fonts, "the Korean font is embedded"
+    assert len(response.content) < 1_500_000, f"fonts are subset ({len(response.content)} bytes)"
 
 
 @pytest.mark.skipif(pdf_font() is None, reason="no Korean-capable font on this host")

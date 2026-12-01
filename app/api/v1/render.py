@@ -378,12 +378,17 @@ def html_to_pdf(body_html: str, title: str) -> bytes:
         if pages > 2000:
             break
     writer.close()
-    data = buffer.getvalue()
-    # Verify: a real PDF that opens and has pages.
-    check = pymupdf.open(stream=data, filetype="pdf")
+    # Embed only the glyphs used (a full CJK font is several MB per file), then verify: a real
+    # PDF that opens and has pages.
+    check = pymupdf.open(stream=buffer.getvalue(), filetype="pdf")
     try:
         if check.page_count < 1:
             raise _fail(500, "pdf_render_failed", "the rendered PDF has no pages")
+        try:
+            check.subset_fonts()
+        except Exception:  # noqa: BLE001 - an unsubsettable font still yields a valid PDF
+            pass
+        data = check.tobytes(garbage=3, deflate=True)
     finally:
         check.close()
     return data
