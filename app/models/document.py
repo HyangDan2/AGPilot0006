@@ -7,6 +7,10 @@ class SourceLocation(BaseModel):
     slide: Optional[int] = None
     slide_start: Optional[int] = None
     slide_end: Optional[int] = None
+    # WO-R3.1: spreadsheet locator (sheet name and 1-based row range).
+    sheet: Optional[str] = None
+    row_start: Optional[int] = None
+    row_end: Optional[int] = None
 
 class FigureInfo(BaseModel):
     figure_id: str
