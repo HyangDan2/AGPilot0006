@@ -25,7 +25,7 @@ from app.knowledge.contracts import (
 from app.knowledge.service import KnowledgeService
 from app.knowledge.store import KnowledgeStore
 
-AUTH = {"Authorization": "Bearer hd2-doc-secret-token-key-2026"}
+AUTH = {"Authorization": "Bearer test-only-agtools-service-token-0123456789"}
 
 
 def test_mime_normalization_prefers_real_format_then_extension():

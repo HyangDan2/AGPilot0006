@@ -153,7 +153,7 @@ class GatewayVisionAnalyzer:
         max_tokens: int = 1024,
     ) -> None:
         self.base_url = (base_url or "").strip().rstrip("/")
-        self.route = (route or "hd2ai-admin").strip()
+        self.route = (route or "").strip()
         self.token = token or ""
         self.model = model
         self.timeout = float(timeout)
@@ -162,13 +162,13 @@ class GatewayVisionAnalyzer:
 
     @property
     def configured(self) -> bool:
-        return bool(self.base_url and self.token)
+        return bool(self.base_url and self.token and self.route)
 
     @classmethod
     def from_settings(cls) -> Optional["GatewayVisionAnalyzer"]:
         analyzer = cls(
             base_url=getattr(settings, "KNOWLEDGE_VISION_GATEWAY_URL", "") or "",
-            route=getattr(settings, "KNOWLEDGE_VISION_GATEWAY_ROUTE", "hd2ai-admin") or "hd2ai-admin",
+            route=getattr(settings, "KNOWLEDGE_VISION_GATEWAY_ROUTE", "") or "",
             token=getattr(settings, "KNOWLEDGE_VISION_GATEWAY_TOKEN", "") or "",
             timeout=float(getattr(settings, "KNOWLEDGE_VISION_TIMEOUT_SECONDS", 60) or 60),
         )

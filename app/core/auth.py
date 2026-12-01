@@ -12,6 +12,9 @@ class CallerContext(BaseModel):
     access_scope: str = "read_write"
     is_authenticated: bool = True
 
+_RETIRED_TOKENS = frozenset({"hd2-doc-secret-token-key-2026"})  # published legacy default
+
+
 def get_current_caller(
     auth_creds: Optional[HTTPAuthorizationCredentials] = Security(bearer_scheme),
     x_service_token: Optional[str] = Header(None, alias="X-Service-Token"),
@@ -38,7 +41,8 @@ def get_current_caller(
             is_authenticated=True,
         )
 
-    if not token or token != settings.SERVICE_TOKEN:
+    configured = settings.SERVICE_TOKEN or ""
+    if not configured or configured in _RETIRED_TOKENS or not token or token != configured:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid or missing service authentication token",

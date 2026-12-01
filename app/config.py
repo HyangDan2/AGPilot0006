@@ -19,7 +19,9 @@ class Settings:
     DATABASE_PATH: Path = DATA_DIR / "metadata.sqlite3"
     
     # Authentication & Access Control (Work Order A-2)
-    SERVICE_TOKEN: str = os.getenv("DOCUMENT_SERVICE_TOKEN", "hd2-doc-secret-token-key-2026")
+    # WO-R3.1 WO-09: no built-in token. Unset (or the retired published default) means every
+    # authenticated call is refused -- a deployment that forgets the token fails closed.
+    SERVICE_TOKEN: str = os.getenv("DOCUMENT_SERVICE_TOKEN", "")
     AUTH_REQUIRED: bool = os.getenv("AUTH_REQUIRED", "true").lower() in ("true", "1", "yes")
     BYPASS_AUTH_IN_DEV: bool = os.getenv("BYPASS_AUTH_IN_DEV", "false").lower() in ("true", "1", "yes")
     
@@ -56,7 +58,8 @@ class Settings:
     KNOWLEDGE_VISION_GATEWAY_URL: str = os.getenv(
         "KNOWLEDGE_VISION_GATEWAY_URL", os.getenv("AGTOOLS_GATEWAY_URL", "")
     )
-    KNOWLEDGE_VISION_GATEWAY_ROUTE: str = os.getenv("KNOWLEDGE_VISION_GATEWAY_ROUTE", "hd2ai-admin")
+    # WO-R3.1 WO-09: no product route baked into the engine; unset means vision is not configured.
+    KNOWLEDGE_VISION_GATEWAY_ROUTE: str = os.getenv("KNOWLEDGE_VISION_GATEWAY_ROUTE", "")
     KNOWLEDGE_VISION_GATEWAY_TOKEN: str = os.getenv("KNOWLEDGE_VISION_GATEWAY_TOKEN", "")
     KNOWLEDGE_VISION_TIMEOUT_SECONDS: float = float(os.getenv("KNOWLEDGE_VISION_TIMEOUT_SECONDS", "60"))
     KNOWLEDGE_OCR_ENABLED: bool = os.getenv("KNOWLEDGE_OCR_ENABLED", "false").lower() in ("true", "1", "yes")

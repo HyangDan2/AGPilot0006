@@ -7,7 +7,7 @@ from fastapi.testclient import TestClient
 from app.main import app
 from tests.knowledge_fixtures import make_docx, make_xlsx
 
-AUTH = {"Authorization": "Bearer hd2-doc-secret-token-key-2026"}
+AUTH = {"Authorization": "Bearer test-only-agtools-service-token-0123456789"}
 DOCX = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
 XLSX = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
 
