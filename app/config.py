@@ -63,6 +63,15 @@ class Settings:
     KNOWLEDGE_VISION_GATEWAY_TOKEN: str = os.getenv("KNOWLEDGE_VISION_GATEWAY_TOKEN", "")
     KNOWLEDGE_VISION_TIMEOUT_SECONDS: float = float(os.getenv("KNOWLEDGE_VISION_TIMEOUT_SECONDS", "60"))
     KNOWLEDGE_OCR_ENABLED: bool = os.getenv("KNOWLEDGE_OCR_ENABLED", "false").lower() in ("true", "1", "yes")
+    # WO-R3.2 item 5: Tesseract settings. Languages use Tesseract's names ("kor+eng"); every one must
+    # be installed or OCR reports itself unavailable instead of reading Korean as Latin noise.
+    KNOWLEDGE_OCR_LANGUAGES: str = os.getenv("KNOWLEDGE_OCR_LANGUAGES", "eng")
+    KNOWLEDGE_OCR_TESSERACT_CMD: str = os.getenv("KNOWLEDGE_OCR_TESSERACT_CMD", "")
+    KNOWLEDGE_OCR_DPI: int = int(os.getenv("KNOWLEDGE_OCR_DPI", "300"))
+    # Tesseract page segmentation. 4 (one column of variable-size text) keeps every line of a
+    # scanned Korean page; the automatic mode 3 dropped lines in the WO-R3.2 kor+eng verification.
+    KNOWLEDGE_OCR_PSM: str = os.getenv("KNOWLEDGE_OCR_PSM", "4")
+    KNOWLEDGE_OCR_TIMEOUT_SECONDS: float = float(os.getenv("KNOWLEDGE_OCR_TIMEOUT_SECONDS", "120"))
 
     def init_directories(self) -> None:
         self.DOCUMENTS_DIR.mkdir(parents=True, exist_ok=True)

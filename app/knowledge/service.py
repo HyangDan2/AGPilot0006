@@ -57,6 +57,7 @@ from app.knowledge.contracts import (
     normalize_mime,
     utc_now_iso,
 )
+from app.knowledge.contracts import make_citation
 from app.knowledge.engines import docx_engine, pdf_engine, pptx_engine, text_engine, xlsx_engine
 from app.knowledge.engines.base import ApplyResult
 from app.knowledge.store import KnowledgeStore
@@ -217,7 +218,7 @@ class KnowledgeService:
             )
         if family is FormatFamily.PDF and any(
             warning.endswith("no_text_layer") for warning in response.warnings
-        ) and request.include_images:
+        ):
             response = self._augment_ocr(data, ref, request, response)
         response.stats.elapsed_ms = response.stats.elapsed_ms or 0
         return response
@@ -231,38 +232,65 @@ class KnowledgeService:
     def _augment_ocr(
         self, data: bytes, ref: DocumentRef, request: ReadRequest, response: ReadResponse
     ) -> ReadResponse:
-        if not self.vision.status().available:
+        """Text for the scanned pages of this read window (WO-R3.2 item 5).
+
+        OCR (Tesseract) reads a page without a text layer whenever it is available; Vision is the
+        fallback only when the caller asked for images and a Vision model is bound. Each recovered
+        page keeps its page locator and printed label, so a citation points at the original page.
+        Neither available: the page stays empty and the warnings say why.
+        """
+        import re
+
+        from app.knowledge import ocr
+
+        pages = sorted({int(m.group(1)) for w in response.warnings
+                        if (m := re.fullmatch(r"page_(\d+)_no_text_layer", w))})
+        ocr_state = ocr.status()
+        use_vision = request.include_images and self.vision.status().available
+        if not ocr_state["available"] and not use_vision:
             if "vision_unavailable" not in response.warnings:
                 response.warnings.append("vision_unavailable")
+            response.warnings.append(f"ocr_unavailable:{ocr_state['reason']}")
             return response
         try:
             import fitz
 
-            document = fitz.open(self.store.revision_path(ref.document_id, ref.revision, ref.name))
-            for page_number, warning in enumerate(
-                [w for w in response.warnings if w.endswith("no_text_layer")], start=1
-            ):
-                pass
-            for page_index in range(document.page_count):
-                page = document.load_page(page_index)
-                if (page.get_text("text") or "").strip():
-                    continue
-                pixmap = page.get_pixmap(dpi=144)
-                result_vision = self.vision.analyze(pixmap.tobytes("png"), "image/png", "Extract all text verbatim.")
-                if result_vision.available and result_vision.text:
-                    response.nodes.append(
-                        DocNode(
-                            node_id=f"ocr-p{page_index + 1}",
-                            kind=NodeKind.PARAGRAPH,
-                            text=result_vision.text,
-                            locator=Locator(kind=LocatorKind.PAGE, page=page_index + 1),
-                            meta={"engine": result_vision.engine, "model": result_vision.model},
-                        )
+            document = fitz.open(stream=data, filetype="pdf")  # the bytes being read (inline or stored)
+            for page_number in pages:
+                page = document.load_page(page_number - 1)
+                text, engine, model = None, None, None
+                if ocr_state["available"]:
+                    text, engine = ocr.pdf_page_text(page), "ocr"
+                if not text and use_vision:
+                    result_vision = self.vision.analyze(
+                        page.get_pixmap(dpi=144).tobytes("png"), "image/png", "Extract all text verbatim."
                     )
-                    response.warnings.append(f"page_{page_index + 1}_ocr_used")
-                else:
-                    response.warnings.append(f"page_{page_index + 1}_vision_unavailable")
+                    if result_vision.available and result_vision.text:
+                        text, engine, model = result_vision.text, result_vision.engine, result_vision.model
+                if not text:
+                    response.warnings.append(f"page_{page_number}_text_unavailable")
+                    continue
+                try:
+                    label = (page.get_label() or "").strip() or None
+                except Exception:  # pragma: no cover - damaged label tree
+                    label = None
+                locator = Locator(kind=LocatorKind.PAGE, page=page_number)
+                response.nodes.append(
+                    DocNode(
+                        node_id=f"ocr-p{page_number}",
+                        kind=NodeKind.PARAGRAPH,
+                        text=text,
+                        locator=locator,
+                        meta={"engine": engine, "model": model, "ocr_languages": ocr_state["languages"],
+                              "pdf_page_index": page_number - 1, "pdf_page_number": page_number,
+                              "printed_page_label": label},
+                    )
+                )
+                response.citations.append(make_citation(ref, locator, text[:600], content_hash=ref.content_hash))
+                response.warnings.append(f"page_{page_number}_{'ocr' if engine == 'ocr' else 'vision'}_used")
             document.close()
+            # Recovered pages take their place in reading order.
+            response.nodes.sort(key=lambda node: (getattr(node.locator, "page", None) or 0))
         except Exception as exc:  # pragma: no cover - defensive
             response.warnings.append(f"ocr_failed:{type(exc).__name__}")
         return response
