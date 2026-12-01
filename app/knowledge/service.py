@@ -147,8 +147,11 @@ class KnowledgeService:
                 request.blocks, template=template_path, metadata=request.metadata
             )
         elif family is FormatFamily.XLSX:
+            metadata = dict(request.metadata or {})
+            # WO-R3.1 WO-02: the sheet name is part of the request, not always "Sheet1".
+            sheet_name = str(metadata.pop("sheet_name", "") or "Sheet1")
             data = xlsx_engine.create_xlsx(
-                request.blocks, template=template_path, metadata=request.metadata
+                request.blocks, template=template_path, metadata=metadata, sheet_name=sheet_name
             )
         elif family is FormatFamily.PPTX:
             data = pptx_engine.create_pptx(

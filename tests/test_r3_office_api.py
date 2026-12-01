@@ -50,7 +50,7 @@ def client(service):
     return TestClient(
         app,
         headers={
-            "Authorization": "Bearer hd2-doc-secret-token-key-2026",
+            "Authorization": "Bearer test-only-agtools-service-token-0123456789",
             "X-HD2Lab-User": OWNER,
             "X-HD2Lab-Tenant": "default_tenant",
         },

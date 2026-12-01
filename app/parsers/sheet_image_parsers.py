@@ -39,6 +39,9 @@ class XLSXParser(BaseParser):
         from openpyxl import load_workbook
 
         workbook = load_workbook(str(file_path), read_only=True, data_only=True)
+        # Formula text for cells without a cached value (a workbook never opened in Excel):
+        # the index shows "=B2/C2" instead of an empty cell, so formula and value stay distinct.
+        formulas = load_workbook(str(file_path), read_only=True, data_only=False)
         sections: List[SectionNode] = []
         chunks: List[ChunkItem] = []
         markdown: List[str] = []
@@ -46,16 +49,22 @@ class XLSXParser(BaseParser):
             for sheet_index, sheet in enumerate(workbook.worksheets, start=1):
                 section_id = f"sec_{sheet_index:04d}"
                 rows = []
+                formula_rows = formulas[sheet.title].iter_rows(values_only=True)
                 for row_number, row in enumerate(sheet.iter_rows(values_only=True), start=1):
                     if row_number > MAX_ROWS_PER_SHEET:
                         break
-                    cells = [_cell(v) for v in row]
+                    raw = next(formula_rows, ())
+                    cells = [
+                        _cell(v) if v is not None or not (isinstance(f, str) and f.startswith("=")) else f
+                        for v, f in zip(row, list(raw) + [None] * (len(row) - len(raw)))
+                    ]
                     if any(cells):
                         rows.append((row_number, "\t".join(cells).rstrip("\t")))
                 header = rows[0][1] if rows else ""
                 sections.append(SectionNode(
                     section_id=section_id, title=sheet.title, level=1,
-                    content=f"{len(rows)} non-empty rows", source=SourceLocation(type="xlsx", page=sheet_index),
+                    content=f"{len(rows)} non-empty rows",
+                    source=SourceLocation(type="xlsx", page=sheet_index, sheet=sheet.title),
                 ))
                 markdown.append(f"## {sheet.title}\n")
                 body = rows[1:] if len(rows) > 1 else rows
@@ -66,11 +75,13 @@ class XLSXParser(BaseParser):
                     text = text[:MAX_CHUNK_CHARS]
                     chunks.append(ChunkItem(
                         chunk_id=f"chk_{len(chunks) + 1:04d}", document_id=document_id, parent_section_id=section_id,
-                        content=text, source=SourceLocation(type="xlsx", page=sheet_index), token_count=_tokens(text),
+                        content=text, token_count=_tokens(text),
+                        source=SourceLocation(type="xlsx", page=sheet_index, sheet=sheet.title, row_start=first, row_end=last),
                     ))
                     markdown.append(text + "\n")
         finally:
             workbook.close()
+            formulas.close()
         return ParseResult(
             document_id=document_id, doc_type="xlsx", page_count=len(sections), sections=sections,
             chunks=chunks, markdown="\n".join(markdown), metadata={"sheets": [s.title for s in sections]},
