@@ -15,3 +15,6 @@ Pillow>=11.0.0
 pytest>=8.3.0
 httpx>=0.28.0
 openpyxl>=3.1.5,<3.2  # XLSX parser and engine (WO-R3.1: was missing; production venv lacked it)
+
+# WO-R3.2: IANA time zones for zoneinfo on hosts without a system database (Windows).
+tzdata>=2024.1
