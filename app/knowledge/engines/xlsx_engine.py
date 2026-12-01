@@ -324,13 +324,29 @@ def create_xlsx(
     metadata: Optional[Dict[str, Any]] = None,
     sheet_name: str = "Sheet1",
     start_row: Optional[int] = None,
+    template_mode: str = "whole",
 ) -> bytes:
     from openpyxl import Workbook, load_workbook
     from openpyxl.styles import Font
     from openpyxl.worksheet.table import Table as XLTable, TableStyleInfo
 
     workbook = load_workbook(str(template)) if template else Workbook()
-    if template:
+    if template and template_mode == "styles":
+        # Keep the workbook theme, named styles and the first sheet's column widths and layout;
+        # remove every sheet's content, tables, charts and rules, and the other sheets.
+        for extra in workbook.sheetnames[1:]:
+            del workbook[extra]
+        sheet = workbook[workbook.sheetnames[0]]
+        if sheet.max_row:
+            sheet.delete_rows(1, sheet.max_row)
+        sheet._charts = []
+        sheet._images = []
+        for name in list(sheet.tables):
+            del sheet.tables[name]
+        sheet.conditional_formatting = type(sheet.conditional_formatting)()
+        sheet.merged_cells.ranges = set() if isinstance(sheet.merged_cells.ranges, set) else []
+        sheet.title = sheet_name[:31]
+    elif template:
         sheet = workbook[workbook.sheetnames[0]]
     else:
         sheet = workbook.active
@@ -342,7 +358,7 @@ def create_xlsx(
     # overwriting the header or the data the template was chosen for.
     if start_row is not None:
         row_cursor = max(1, int(start_row))
-    elif template and sheet.max_row and any(
+    elif template and template_mode != "styles" and sheet.max_row and any(
         cell.value is not None for row in sheet.iter_rows() for cell in row
     ):
         row_cursor = int(sheet.max_row) + 2

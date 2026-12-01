@@ -145,18 +145,21 @@ class KnowledgeService:
         warnings: List[str] = []
         if family is FormatFamily.DOCX:
             data = docx_engine.create_docx(
-                request.blocks, template=template_path, metadata=request.metadata
+                request.blocks, template=template_path, metadata=request.metadata,
+                template_mode=request.template_mode,
             )
         elif family is FormatFamily.XLSX:
             metadata = dict(request.metadata or {})
             # WO-R3.1 WO-02: the sheet name is part of the request, not always "Sheet1".
             sheet_name = str(metadata.pop("sheet_name", "") or "Sheet1")
             data = xlsx_engine.create_xlsx(
-                request.blocks, template=template_path, metadata=metadata, sheet_name=sheet_name
+                request.blocks, template=template_path, metadata=metadata, sheet_name=sheet_name,
+                template_mode=request.template_mode,
             )
         elif family is FormatFamily.PPTX:
             data = pptx_engine.create_pptx(
-                request.blocks, template=template_path, metadata=request.metadata
+                request.blocks, template=template_path, metadata=request.metadata,
+                template_mode=request.template_mode,
             )
         elif family in (FormatFamily.TEXT, FormatFamily.CSV):
             text = _blocks_to_text(request.blocks)
