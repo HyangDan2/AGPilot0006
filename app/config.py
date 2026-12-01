@@ -68,6 +68,9 @@ class Settings:
     KNOWLEDGE_OCR_LANGUAGES: str = os.getenv("KNOWLEDGE_OCR_LANGUAGES", "eng")
     KNOWLEDGE_OCR_TESSERACT_CMD: str = os.getenv("KNOWLEDGE_OCR_TESSERACT_CMD", "")
     KNOWLEDGE_OCR_DPI: int = int(os.getenv("KNOWLEDGE_OCR_DPI", "300"))
+    # Tesseract page segmentation. 4 (one column of variable-size text) keeps every line of a
+    # scanned Korean page; the automatic mode 3 dropped lines in the WO-R3.2 kor+eng verification.
+    KNOWLEDGE_OCR_PSM: str = os.getenv("KNOWLEDGE_OCR_PSM", "4")
     KNOWLEDGE_OCR_TIMEOUT_SECONDS: float = float(os.getenv("KNOWLEDGE_OCR_TIMEOUT_SECONDS", "120"))
 
     def init_directories(self) -> None:

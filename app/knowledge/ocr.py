@@ -62,7 +62,10 @@ def image_to_text(image_bytes: bytes) -> Optional[str]:
         return None
     try:
         done = subprocess.run(
-            [_command(), "stdin", "stdout", "-l", "+".join(_languages()), "--psm", "3"],
+            # preserve_interword_spaces: without it Korean comes back one syllable at a time
+            # ("처 리 량"), which no search for "처리량" can match.
+            [_command(), "stdin", "stdout", "-l", "+".join(_languages()),
+             "--psm", str(settings.KNOWLEDGE_OCR_PSM or "4"), "-c", "preserve_interword_spaces=1"],
             input=image_bytes, capture_output=True, timeout=settings.KNOWLEDGE_OCR_TIMEOUT_SECONDS,
         )
     except (OSError, subprocess.SubprocessError):

@@ -34,13 +34,15 @@ async def _convert_uploaded_docx(
     if not content.startswith(b"PK\x03\x04"):
         raise HTTPException(status_code=400, detail="Invalid DOCX archive signature")
 
-    with tempfile.NamedTemporaryFile(suffix=".docx", delete=True) as tmp:
-        tmp.write(content)
-        tmp.flush()
+    # WO-R3.2: an open NamedTemporaryFile cannot be reopened by name on Windows (every upload
+    # failed there with 422); a private temporary directory works on every OS.
+    with tempfile.TemporaryDirectory(prefix="docx-to-md-") as tmp_dir:
+        tmp_path = Path(tmp_dir) / "upload.docx"
+        tmp_path.write_bytes(content)
         try:
             effective_img_mode = "assets" if response_format == "zip" else image_mode
             result = convert_docx(
-                Path(tmp.name),
+                tmp_path,
                 filename=filename,
                 table_mode=table_mode,
                 image_mode=effective_img_mode,
