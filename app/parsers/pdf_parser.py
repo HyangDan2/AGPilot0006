@@ -68,15 +68,27 @@ class PDFParser(BaseParser):
                     pass
             page_to_figures[page_num] = page_figs
 
+        # 1b. WO-R3.2 item 5: a scanned page has no text layer. With OCR available its text comes
+        # from Tesseract and keeps its page number; without it the page stays empty (never guessed).
+        from app.knowledge import ocr
+
+        ocr_text: Dict[int, str] = {}
+        ocr_state = ocr.status()
+        for page_num in range(1, page_count + 1):
+            if not doc[page_num - 1].get_text("text").strip() and ocr_state["available"]:
+                text = ocr.pdf_page_text(doc[page_num - 1])
+                if text:
+                    ocr_text[page_num] = text
+
         # 2. Extract Document Hierarchy: Bookmarks/TOC vs Heuristics
         toc = doc.get_toc()  # [[lvl, title, page], ...]
         
         if toc:
             # Use TOC bookmarks (Work Order B-3)
-            sections = self._parse_with_toc(doc, toc, document_id, page_to_figures)
+            sections = self._parse_with_toc(doc, toc, document_id, page_to_figures, ocr_text)
         else:
             # Heuristic heading detection
-            sections = self._parse_with_heuristics(doc, document_id, page_to_figures)
+            sections = self._parse_with_heuristics(doc, document_id, page_to_figures, ocr_text)
 
         # 3. Build Markdown & Chunks
         for sec in sections:
@@ -115,6 +127,9 @@ class PDFParser(BaseParser):
                 "format": "PDF",
                 "page_count": page_count,
                 "has_bookmarks": bool(toc),
+                "ocr": {"engine": ocr_state["engine"], "available": ocr_state["available"],
+                        "reason": ocr_state["reason"], "languages": ocr_state["languages"],
+                        "pages": sorted(ocr_text)},
                 "tree": hierarchy.model_dump()
             }
         )
@@ -124,7 +139,8 @@ class PDFParser(BaseParser):
         doc: fitz.Document,
         toc: List[List[Any]],
         document_id: str,
-        page_to_figures: Dict[int, List[str]]
+        page_to_figures: Dict[int, List[str]],
+        ocr_text: Optional[Dict[int, str]] = None,
     ) -> List[SectionNode]:
         sections: List[SectionNode] = []
         parent_stack: List[tuple[int, str]] = []  # [(level, section_id)]
@@ -145,7 +161,7 @@ class PDFParser(BaseParser):
 
             for p in range(p_num, min(next_p_num + 1, len(doc) + 1)):
                 if p <= len(doc):
-                    sec_text_parts.append(doc[p - 1].get_text("text").strip())
+                    sec_text_parts.append(doc[p - 1].get_text("text").strip() or (ocr_text or {}).get(p, ""))
                     sec_figures.extend(page_to_figures.get(p, []))
 
             sec = SectionNode(
@@ -167,7 +183,8 @@ class PDFParser(BaseParser):
         self,
         doc: fitz.Document,
         document_id: str,
-        page_to_figures: Dict[int, List[str]]
+        page_to_figures: Dict[int, List[str]],
+        ocr_text: Optional[Dict[int, str]] = None,
     ) -> List[SectionNode]:
         """Heuristically segments PDF pages into sections by inspecting text blocks."""
         sections: List[SectionNode] = []
@@ -190,6 +207,11 @@ class PDFParser(BaseParser):
                     if not title and len(first_line) < 80:
                         title = first_line
                     page_text_lines.append(b_text)
+
+            if not page_text_lines and page_num in (ocr_text or {}):
+                page_text_lines = [ocr_text[page_num]]
+                first = ocr_text[page_num].strip().splitlines()[0].strip()
+                title = first if len(first) < 80 else None
 
             if not title:
                 title = f"Page {page_num}"

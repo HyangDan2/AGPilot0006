@@ -121,16 +121,9 @@ class VisionEngine:
                 return self._ocr(image_bytes, mime_type)
             except Exception:
                 return None
-        if not getattr(settings, "KNOWLEDGE_OCR_ENABLED", False):
-            return None
-        try:  # optional dependency: never required for a basic install
-            import pytesseract  # type: ignore
-            from PIL import Image
+        from app.knowledge import ocr  # WO-R3.2: the tesseract executable, configured languages
 
-            image = Image.open(io.BytesIO(image_bytes))
-            return pytesseract.image_to_string(image) or None
-        except Exception:
-            return None
+        return ocr.image_to_text(image_bytes)
 
 
 class GatewayVisionAnalyzer:
@@ -296,7 +289,9 @@ def load_vision_capability(path: Optional[str] = None) -> VisionCapability:
         engine=str(payload.get("engine", "gateway")),
         model=selected,
         capability_source=str(payload.get("capability_source", f"file:{candidate}")),
-        ocr_fallback=bool(payload.get("ocr_fallback", getattr(settings, "KNOWLEDGE_OCR_ENABLED", False))),
+        # WO-R3.2: OCR is this host's capability (tesseract here), not the Gateway's; the payload
+        # can add it but never switch off a locally enabled engine.
+        ocr_fallback=bool(getattr(settings, "KNOWLEDGE_OCR_ENABLED", False) or payload.get("ocr_fallback")),
         ocr_engine=payload.get("ocr_engine"),
         reason=None if available else "capability_absent",
     )
