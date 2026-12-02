@@ -36,6 +36,9 @@ MAX_TEXT_CHARS = 2_000_000
 PREVIEW_MAX_ROWS = 200
 PREVIEW_MAX_COLS = 40
 PREVIEW_MAX_BLOCKS = 2000
+#: WO-R33 WP-08.2: preview limits shape the *preview* only.  An export renders the whole document;
+#: above this many cells/blocks it fails explicitly (or the caller picks a sheet / row range).
+EXPORT_MAX_CELLS = int(os.environ.get("AGTOOLS_EXPORT_MAX_CELLS", "250000"))
 
 DOCX = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
 XLSX = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
@@ -82,7 +85,8 @@ def _cell_text(value: Any) -> str:
     return str(value)
 
 
-def preview_docx(data: bytes) -> Dict[str, Any]:
+def preview_docx(data: bytes, *, max_rows: Optional[int] = PREVIEW_MAX_ROWS, max_cols: Optional[int] = PREVIEW_MAX_COLS,
+                 max_blocks: Optional[int] = PREVIEW_MAX_BLOCKS) -> Dict[str, Any]:
     import docx  # python-docx
     from docx.table import Table
     from docx.text.paragraph import Paragraph
@@ -91,7 +95,7 @@ def preview_docx(data: bytes) -> Dict[str, Any]:
     blocks: List[Dict[str, Any]] = []
     body = document.element.body
     for child in body.iterchildren():
-        if len(blocks) >= PREVIEW_MAX_BLOCKS:
+        if max_blocks is not None and len(blocks) >= max_blocks:
             blocks.append({"type": "truncated"})
             break
         tag = child.tag.rsplit("}", 1)[-1]
@@ -110,26 +114,33 @@ def preview_docx(data: bytes) -> Dict[str, Any]:
                 blocks.append({"type": "paragraph", "text": text})
         elif tag == "tbl":
             table = Table(child, document)
-            rows = [[cell.text for cell in row.cells][:PREVIEW_MAX_COLS] for row in table.rows[:PREVIEW_MAX_ROWS]]
-            blocks.append({"type": "table", "rows": rows})
+            rows = [[cell.text for cell in row.cells][:max_cols] for row in table.rows[:max_rows]]
+            blocks.append({"type": "table", "rows": rows, "truncated": (max_rows is not None and len(table.rows) > max_rows)
+                           or (max_cols is not None and any(len(row.cells) > max_cols for row in table.rows))})
     section = document.sections[0] if document.sections else None
     header = " ".join(p.text for p in section.header.paragraphs if p.text.strip()) if section else ""
     footer = " ".join(p.text for p in section.footer.paragraphs if p.text.strip()) if section else ""
     return {"kind": "docx", "blocks": blocks, "header": header, "footer": footer}
 
 
-def preview_xlsx(data: bytes) -> Dict[str, Any]:
+def preview_xlsx(data: bytes, *, max_rows: Optional[int] = PREVIEW_MAX_ROWS, max_cols: Optional[int] = PREVIEW_MAX_COLS,
+                 max_blocks: Optional[int] = None, sheet_name: Optional[str] = None,
+                 row_limit: Optional[int] = None) -> Dict[str, Any]:
     import openpyxl
 
     formulas = openpyxl.load_workbook(io.BytesIO(data), data_only=False, read_only=False)
     values = openpyxl.load_workbook(io.BytesIO(data), data_only=True, read_only=False)
     sheets = []
-    for sheet in formulas.worksheets:
+    selected = [sheet for sheet in formulas.worksheets if sheet_name in (None, "", sheet.title)]
+    if sheet_name and not selected:
+        raise _fail(422, "sheet_not_found", f"no sheet named {sheet_name}")
+    for sheet in selected:
         cached = values[sheet.title]
         rows: List[List[Dict[str, Any]]] = []
         formula_count = 0
-        max_row = min(sheet.max_row or 0, PREVIEW_MAX_ROWS)
-        max_col = min(sheet.max_column or 0, PREVIEW_MAX_COLS)
+        limit_rows = row_limit if row_limit is not None else max_rows
+        max_row = (sheet.max_row or 0) if limit_rows is None else min(sheet.max_row or 0, limit_rows)
+        max_col = (sheet.max_column or 0) if max_cols is None else min(sheet.max_column or 0, max_cols)
         for r in range(1, max_row + 1):
             row = []
             for c in range(1, max_col + 1):
@@ -155,7 +166,8 @@ def preview_xlsx(data: bytes) -> Dict[str, Any]:
     return {"kind": "xlsx", "sheets": sheets}
 
 
-def preview_pptx(data: bytes) -> Dict[str, Any]:
+def preview_pptx(data: bytes, *, max_rows: Optional[int] = PREVIEW_MAX_ROWS, max_cols: Optional[int] = PREVIEW_MAX_COLS,
+                 max_blocks: Optional[int] = None) -> Dict[str, Any]:
     from pptx import Presentation
 
     deck = Presentation(io.BytesIO(data))
@@ -176,7 +188,7 @@ def preview_pptx(data: bytes) -> Dict[str, Any]:
                 else:
                     texts.append(text)
             if getattr(shape, "has_table", False) and shape.has_table:
-                tables.append([[cell.text for cell in row.cells][:PREVIEW_MAX_COLS] for row in list(shape.table.rows)[:PREVIEW_MAX_ROWS]])
+                tables.append([[cell.text for cell in row.cells][:max_cols] for row in list(shape.table.rows)[:max_rows]])
             if getattr(shape, "has_chart", False) and shape.has_chart:
                 charts += 1
         notes = slide.notes_slide.notes_text_frame.text if slide.has_notes_slide and slide.notes_slide.notes_text_frame else ""
@@ -185,12 +197,16 @@ def preview_pptx(data: bytes) -> Dict[str, Any]:
             "slide_width": int(deck.slide_width or 0), "slide_height": int(deck.slide_height or 0)}
 
 
-def build_preview(name: str, mime: Optional[str], data: bytes) -> Dict[str, Any]:
+def build_preview(name: str, mime: Optional[str], data: bytes, *, full: bool = False, **options: Any) -> Dict[str, Any]:
+    """``full=True`` (export) lifts every preview limit; options pick an explicit sheet / row range."""
     kind = _kind(name, mime)
     if kind is None:
         raise _fail(415, "unsupported_media_type", "preview supports DOCX, XLSX and PPTX")
+    limits: Dict[str, Any] = {"max_rows": None, "max_cols": None, "max_blocks": None} if full else {}
+    if kind == "xlsx":
+        limits.update({key: value for key, value in options.items() if key in ("sheet_name", "row_limit")})
     try:
-        result = {"docx": preview_docx, "xlsx": preview_xlsx, "pptx": preview_pptx}[kind](data)
+        result = {"docx": preview_docx, "xlsx": preview_xlsx, "pptx": preview_pptx}[kind](data, **limits)
     except HTTPException:
         raise
     except Exception as exc:  # corrupt archive, encrypted file
@@ -304,6 +320,35 @@ def _strip_active_html(source: str) -> str:
     return match.group(1) if match else source
 
 
+#: Columns per printed table band.  A page cannot show 50 columns; instead of letting the layout
+#: engine clip them (WO-R33 WP-08.2), wide tables are printed as consecutive column bands.
+EXPORT_BAND_COLUMNS = 8
+
+
+def _column_label(index: int) -> str:
+    label = ""
+    index += 1
+    while index:
+        index, rem = divmod(index - 1, 26)
+        label = chr(65 + rem) + label
+    return label
+
+
+def _table_html(rows: List[List[str]], *, letters: bool = False) -> str:
+    esc = lambda value: html.escape(str(value), quote=False)  # noqa: E731
+    width = max((len(row) for row in rows), default=0)
+    if width <= EXPORT_BAND_COLUMNS:
+        return "<table>" + "".join("<tr>" + "".join(f"<td>{esc(c)}</td>" for c in row) + "</tr>" for row in rows) + "</table>"
+    parts = []
+    for start in range(0, width, EXPORT_BAND_COLUMNS):
+        end = min(width, start + EXPORT_BAND_COLUMNS)
+        label = (f"{_column_label(start)}–{_column_label(end - 1)}" if letters else f"{start + 1}–{end}")
+        parts.append(f"<p class=\"band\">열 {label} / 전체 {width}열</p>")
+        parts.append("<table>" + "".join(
+            "<tr>" + "".join(f"<td>{esc(c)}</td>" for c in row[start:end]) + "</tr>" for row in rows) + "</table>")
+    return "\n".join(parts)
+
+
 def _preview_to_html(preview: Dict[str, Any]) -> str:
     esc = lambda value: html.escape(str(value), quote=False)  # noqa: E731
     parts: List[str] = []
@@ -317,20 +362,17 @@ def _preview_to_html(preview: Dict[str, Any]) -> str:
             elif block["type"] == "bullet":
                 parts.append(f"<ul><li>{esc(block['text'])}</li></ul>")
             elif block["type"] == "table":
-                parts.append("<table>" + "".join("<tr>" + "".join(f"<td>{esc(c)}</td>" for c in row) + "</tr>"
-                                                 for row in block["rows"]) + "</table>")
+                parts.append(_table_html(block["rows"]))
     elif preview["kind"] == "xlsx":
         for sheet in preview["sheets"]:
             parts.append(f"<h2>{esc(sheet['name'])}</h2>")
-            parts.append("<table>" + "".join("<tr>" + "".join(f"<td>{esc(c['v'])}</td>" for c in row) + "</tr>"
-                                             for row in sheet["rows"]) + "</table>")
+            parts.append(_table_html([[c["v"] for c in row] for row in sheet["rows"]], letters=True))
     elif preview["kind"] == "pptx":
         for slide in preview["slides"]:
             parts.append(f"<h2>{slide['index']}. {esc(slide['title'] or '(제목 없음)')}</h2>")
             parts.extend(f"<p>{esc(t)}</p>" for t in slide["texts"])
             for table in slide["tables"]:
-                parts.append("<table>" + "".join("<tr>" + "".join(f"<td>{esc(c)}</td>" for c in row) + "</tr>"
-                                                 for row in table) + "</table>")
+                parts.append(_table_html(table))
             parts.append('<hr/>')
     return "\n".join(parts)
 
@@ -350,6 +392,7 @@ th, td { border: 0.5pt solid #C4B5E9; padding: 3pt 5pt; font-size: 9.5pt; vertic
 th { background-color: #F2EDF9; }
 blockquote { color: #514369; margin-left: 10pt; }
 hr { color: #C4B5E9; }
+p.band { font-size: 8.5pt; color: #6B5E85; margin: 8pt 0 2pt; }
 """
 
 
@@ -446,28 +489,130 @@ def render_pdf(
     return _pdf_response(data, title)
 
 
+@router.post("/layout")
+async def render_layout(
+    file: UploadFile = File(...),
+    max_pages: int = Form(12),
+    caller: CallerContext = Depends(get_current_caller),
+) -> Dict[str, Any]:
+    """WO-R33 WP-08.1: layout-faithful page images (LibreOffice / PDF), never a structured stand-in."""
+    from starlette.concurrency import run_in_threadpool
+
+    from app.verification.capture import capture
+
+    data = await _read_upload(file)
+    result = await run_in_threadpool(capture, data, file.filename or "document", max_pages=max_pages, max_px=1400)
+    payload = result.as_dict()
+    payload["fidelity_note"] = ("실제 페이지 레이아웃 렌더링입니다." if result.fidelity == "layout"
+                                else (result.limitation or "레이아웃 렌더링을 사용할 수 없습니다."))
+    return payload
+
+
+def _export_size(preview: Dict[str, Any]) -> int:
+    kind = preview["kind"]
+    if kind == "docx":
+        return sum(sum(len(row) for row in block["rows"]) if block["type"] == "table" else 1 for block in preview["blocks"])
+    if kind == "xlsx":
+        return sum(len(sheet["rows"]) * max((len(row) for row in sheet["rows"]), default=0) for sheet in preview["sheets"])
+    return sum(len(slide["texts"]) + sum(len(row) for table in slide["tables"] for row in table) for slide in preview["slides"])
+
+
+def _source_size(name: str, data: bytes) -> Dict[str, Any]:
+    """What the export must contain (rows/columns/blocks of the source), for the completeness check."""
+    kind = _kind(name, None)
+    if kind == "xlsx":
+        import openpyxl
+
+        book = openpyxl.load_workbook(io.BytesIO(data), read_only=True)
+        return {sheet.title: {"rows": sheet.max_row or 0, "columns": sheet.max_column or 0} for sheet in book.worksheets}
+    return {}
+
+
 @router.post("/pdf/file")
 async def render_pdf_file(
     file: UploadFile = File(...),
     title: str = Form(""),
+    fidelity: str = Form("auto"),
+    sheet: str = Form(""),
+    row_limit: Optional[int] = Form(None),
     caller: CallerContext = Depends(get_current_caller),
 ) -> Response:
+    """Export a file to PDF — the whole file, never the preview's first 200 rows / 40 columns.
+
+    * ``fidelity=layout`` (or ``auto`` when LibreOffice is installed and no range is chosen):
+      LibreOffice renders the real page layout (``X-PDF-Fidelity: layout``).
+    * otherwise the full structured content is laid out (``X-PDF-Fidelity: structured``).
+    * a document above ``EXPORT_MAX_CELLS`` fails with ``export_too_large`` unless the caller picks a
+      ``sheet`` and/or ``row_limit`` — the chosen range is stated in ``X-PDF-Range``.
+    """
     data = await _read_upload(file)
     name = file.filename or "document"
+    stem = title or name.rsplit(".", 1)[0]
     if name.lower().endswith(".pdf"):
-        return _pdf_response(data, title or name.rsplit(".", 1)[0])
-    preview = build_preview(name, file.content_type, data)
-    pdf = html_to_pdf(_preview_to_html(preview), title or name.rsplit(".", 1)[0])
-    response = _pdf_response(pdf, title or name.rsplit(".", 1)[0])
+        return _pdf_response(data, stem)
+    mode = (fidelity or "auto").strip().lower()
+    if mode not in ("auto", "layout", "structured"):
+        raise _fail(422, "invalid_fidelity", "fidelity must be auto, layout or structured")
+    ranged = bool(sheet) or row_limit is not None
+    if mode in ("auto", "layout") and not ranged:
+        from app.verification import renderers
+
+        if renderers.soffice_info().available:
+            from starlette.concurrency import run_in_threadpool
+
+            try:
+                pdf = await run_in_threadpool(renderers.office_to_pdf, data, "." + name.rsplit(".", 1)[-1].lower())
+            except renderers.RenderError as exc:
+                if mode == "layout":
+                    raise _fail(502, exc.code, str(exc)) from exc
+            else:
+                response = _pdf_response(pdf, stem)
+                response.headers["X-PDF-Fidelity"] = "layout"
+                response.headers["X-PDF-Content"] = "complete"
+                return response
+        elif mode == "layout":
+            raise _fail(409, "layout_renderer_unavailable", "LibreOffice is not installed on this server")
+    if row_limit is not None and row_limit < 1:
+        raise _fail(422, "invalid_row_limit", "row_limit must be positive")
+    preview = build_preview(name, file.content_type, data, full=True, sheet_name=sheet or None, row_limit=row_limit)
+    size = _export_size(preview)
+    if size > EXPORT_MAX_CELLS:
+        raise _fail(413, "export_too_large",
+                    f"{size} cells exceed the export limit of {EXPORT_MAX_CELLS}; choose a sheet or row range")
+    pdf = html_to_pdf(_preview_to_html(preview), stem)
+    response = _pdf_response(pdf, stem)
     response.headers["X-PDF-Fidelity"] = "structured"
+    if ranged:
+        source = _source_size(name, data)
+        chosen = [s for s in preview.get("sheets", [])]
+        detail = ", ".join(f"{item['name']}: rows 1-{len(item['rows'])} of {source.get(item['name'], {}).get('rows', '?')}"
+                           for item in chosen) or "range"
+        response.headers["X-PDF-Content"] = "range"
+        response.headers["X-PDF-Range"] = quote_header(detail)
+    else:
+        response.headers["X-PDF-Content"] = "complete"
     return response
+
+
+def quote_header(value: str) -> str:
+    from urllib.parse import quote
+
+    return quote(value, safe=" :,-=")
 
 
 def capabilities() -> Dict[str, Any]:
     font = pdf_font()
     return {"preview": ["docx", "xlsx", "pptx"],
             "pdf": {"available": font is not None, "sources": ["markdown", "html", "text", "code", "json", "docx", "xlsx", "pptx"],
-                    "office_fidelity": "structured"}}
+                    "office_fidelity": "layout" if _soffice_available() else "structured",
+                    "export_max_cells": EXPORT_MAX_CELLS},
+            "layout_preview": {"available": _soffice_available(), "formats": ["docx", "xlsx", "pptx", "pdf"]}}
+
+
+def _soffice_available() -> bool:
+    from app.verification.renderers import soffice_info
+
+    return soffice_info().available
 
 
 @router.get("/capabilities")

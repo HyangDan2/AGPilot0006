@@ -152,6 +152,7 @@ class GatewayVisionAnalyzer:
         self.timeout = float(timeout)
         self._client = client
         self.max_tokens = max_tokens
+        self.extra_body: Dict[str, Any] = {}
 
     @property
     def configured(self) -> bool:
@@ -187,6 +188,9 @@ class GatewayVisionAnalyzer:
         }
         if self.model:
             body["model"] = self.model
+        # WO-R33: callers that need a short, structured answer (the verification judge) ask the route
+        # for reasoning off / task instructions; the Gateway still owns the model.
+        body.update(getattr(self, "extra_body", None) or {})
         return body
 
     def __call__(self, image_bytes: bytes, mime_type: str, prompt: str = "") -> str:
