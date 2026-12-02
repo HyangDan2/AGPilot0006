@@ -333,7 +333,7 @@ def _parse_judgement(raw: str) -> Optional[Dict[str, Any]]:
     for line in text.splitlines():
         parts = [part.strip().strip("`*-").strip() for part in line.split("|")]
         if len(parts) >= 2 and parts[0].upper() == "ISSUE":
-            if parts[1]:
+            if parts[1] and parts[1] not in ("없음", "없다", "none", "None", "-"):
                 issues.append(parts[1][:200])
             continue
         if len(parts) >= 2:
