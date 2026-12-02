@@ -167,6 +167,27 @@ def test_judge_uses_only_a_gateway_declared_vision_model():
     garbage = judge([page], criteria, total_pages=1, analyzer=lambda *a: "looks fine",
                     capability=VisionCapability(available=True, model="m"))
     assert garbage["pages"][0]["ok"] is False
+    # what real models send: the line format, or near-JSON with an odd key and unquoted values
+    lines = judge([page], criteria, total_pages=1, analyzer=lambda *a: "no-overflow | pass | 표가 영역 안에 있음\nISSUE | 여백이 좁음",
+                  capability=VisionCapability(available=True, model="m"))
+    assert lines["pages"][0]["verdicts"][0]["verdict"] == "pass" and lines["pages"][0]["issues"] == ["여백이 좁음"]
+    near = judge([page], criteria, total_pages=1,
+                 analyzer=lambda *a: '{ "crit": [ { "id": "no-overflow", "verdict": "fail", "evidence": 오른쪽이 잘림" } ] }',
+                 capability=VisionCapability(available=True, model="m"))
+    assert near["pages"][0]["verdicts"][0]["verdict"] == "fail"
+
+
+def test_judge_asks_the_route_for_reasoning_off():
+    from app.knowledge.vision import GatewayVisionAnalyzer
+
+    analyzer = GatewayVisionAnalyzer(base_url="http://gw", route="r", token="t")
+    sent = {}
+    analyzer.__class__ = type("Probe", (GatewayVisionAnalyzer,), {"__call__": lambda self, img, mime, prompt: (
+        sent.update(self.payload(img, mime, prompt)) or "no-overflow | pass | ok")})
+    judge([{"page": 1, "png_base64": base64.b64encode(b"x").decode()}], [{"id": "no-overflow", "description": "d"}],
+          total_pages=1, analyzer=analyzer, capability=VisionCapability(available=True, model="m"))
+    assert sent["reasoning_effort"] == "off" and sent["max_tokens"] >= 1500 and sent["task_instructions"]
+    assert "이 한 페이지뿐" in sent["messages"][0]["content"][0]["text"]
 
 
 def test_capture_api_and_url_allowlist():

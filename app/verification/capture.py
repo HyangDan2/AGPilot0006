@@ -273,13 +273,17 @@ def _pdf_checks(data: bytes) -> List[Dict[str, Any]]:
 
 # --------------------------------------------------------------------------- vision judge
 JUDGE_PROMPT = (
-    "당신은 문서 결과물의 시각 검수자입니다. 첨부 이미지는 결과물의 {page}페이지(전체 {total}페이지)를 "
-    "실제로 렌더링한 것입니다. 아래 기준 각각에 대해 이 페이지에서 보이는 것만으로 판정하세요. "
-    "보이지 않거나 이 페이지와 무관하면 \"not_applicable\", 판단할 수 없으면 \"unclear\"입니다. "
-    "추측하지 마세요. JSON 하나로만 답하세요: "
-    "{{\"criteria\":[{{\"id\":\"<기준 id>\",\"verdict\":\"pass|fail|unclear|not_applicable\",\"evidence\":\"<보이는 근거, 한국어 한 문장>\"}}],"
-    "\"issues\":[\"<그 밖에 보이는 레이아웃 문제(잘림·겹침·넘침·빈 페이지)>\"]}}\n\n기준:\n{criteria}"
+    "첨부 이미지는 결과물의 {page}페이지(전체 {total}페이지)를 실제로 렌더링한 것입니다. "
+    "아래 기준마다 이 페이지에서 보이는 것만으로 판정하세요. 추측하지 마세요.\n"
+    "- pass: 기준을 만족하는 것이 이 페이지에 보임\n"
+    "- fail: 기준을 어기는 것이 보임(잘림·겹침·넘침·빈 페이지·깨진 글자), 또는 요구한 내용이 있어야 하는데 없음{single}\n"
+    "- not_applicable: 이 페이지와 관계없는 기준(다른 페이지에 있을 수 있음)\n"
+    "- unclear: 판단할 수 없음\n\n"
+    "답은 아래 형식의 줄만 쓰세요. 다른 말은 쓰지 마세요.\n"
+    "<기준 id> | <pass|fail|not_applicable|unclear> | <보이는 근거 한 문장>\n"
+    "ISSUE | <그 밖에 보이는 레이아웃 문제 한 문장> (없으면 생략)\n\n기준:\n{criteria}"
 )
+JUDGE_INSTRUCTIONS = "You are a strict visual QA reviewer. Answer only in the requested line format, in Korean."
 
 
 def judge(pages: List[Dict[str, Any]], criteria: List[Dict[str, Any]], *, total_pages: int,
@@ -295,9 +299,13 @@ def judge(pages: List[Dict[str, Any]], criteria: List[Dict[str, Any]], *, total_
                 else "analyzer_not_bound", "model": capability.model, "capability_source": capability.capability_source,
                 "pages": []}
     listed = "\n".join(f"- {item['id']}: {item['description']}" for item in criteria)
+    if hasattr(analyzer, "extra_body"):
+        analyzer.extra_body = {"reasoning_effort": "off", "task_instructions": JUDGE_INSTRUCTIONS}
+        analyzer.max_tokens = max(int(getattr(analyzer, "max_tokens", 0) or 0), 1500)
     results = []
     for page in pages:
-        prompt = JUDGE_PROMPT.format(page=page["page"], total=total_pages, criteria=listed)
+        single = " (이 문서는 이 한 페이지뿐입니다)" if total_pages <= 1 else ""
+        prompt = JUDGE_PROMPT.format(page=page["page"], total=total_pages, criteria=listed, single=single)
         started = time.perf_counter()
         try:
             raw = analyzer(base64.b64decode(page["png_base64"]), "image/png", prompt)
@@ -313,19 +321,46 @@ def judge(pages: List[Dict[str, Any]], criteria: List[Dict[str, Any]], *, total_
             "capability_source": capability.capability_source, "pages": results}
 
 
+_VERDICT_ALIASES = {"pass": "pass", "fail": "fail", "unclear": "unclear", "not_applicable": "not_applicable",
+                    "n/a": "not_applicable", "na": "not_applicable", "not applicable": "not_applicable"}
+
+
 def _parse_judgement(raw: str) -> Optional[Dict[str, Any]]:
-    text = (raw or "").strip()
+    """Line format first (``id | verdict | evidence``), then lenient JSON; None when nothing parses."""
+    text = re.sub(r"(?s)<think>.*?</think>", "", raw or "").strip()
+    criteria: List[Dict[str, Any]] = []
+    issues: List[str] = []
+    for line in text.splitlines():
+        parts = [part.strip().strip("`*-").strip() for part in line.split("|")]
+        if len(parts) >= 2 and parts[0].upper() == "ISSUE":
+            if parts[1]:
+                issues.append(parts[1][:200])
+            continue
+        if len(parts) >= 2:
+            verdict = _VERDICT_ALIASES.get(parts[1].lower())
+            if verdict and parts[0]:
+                criteria.append({"id": parts[0], "verdict": verdict, "evidence": (parts[2] if len(parts) > 2 else "")[:300]})
+    if criteria:
+        return {"criteria": criteria, "issues": issues[:10]}
     start, end = text.find("{"), text.rfind("}")
     if start < 0 or end <= start:
         return None
+    blob = text[start:end + 1]
     try:
-        data = json.loads(text[start:end + 1])
+        data = json.loads(blob)
     except json.JSONDecodeError:
+        # tolerate unquoted string values, e.g. "evidence": 제목이 보임"
+        found = re.findall(r'"id"\s*:\s*"([^"]+)"\s*,\s*"verdict"\s*:\s*"([a-z_/ ]+)"\s*,\s*"evidence"\s*:\s*"?([^"\n}]*)', blob)
+        if not found:
+            return None
+        data = {"criteria": [{"id": i, "verdict": v, "evidence": e} for i, v, e in found], "issues": []}
+    if not isinstance(data, dict):
         return None
-    if not isinstance(data, dict) or not isinstance(data.get("criteria"), list):
+    items = data.get("criteria") or data.get("crit") or data.get("results") or []
+    criteria = [{"id": str(item.get("id")), "verdict": _VERDICT_ALIASES.get(str(item.get("verdict")).lower()),
+                 "evidence": str(item.get("evidence") or "")[:300]}
+                for item in items if isinstance(item, dict) and item.get("id")]
+    criteria = [item for item in criteria if item["verdict"]]
+    if not criteria:
         return None
-    allowed = {"pass", "fail", "unclear", "not_applicable"}
-    data["criteria"] = [item for item in data["criteria"]
-                        if isinstance(item, dict) and item.get("verdict") in allowed and item.get("id")]
-    data["issues"] = [str(item)[:200] for item in (data.get("issues") or []) if str(item).strip()][:10]
-    return data
+    return {"criteria": criteria, "issues": [str(item)[:200] for item in (data.get("issues") or []) if str(item).strip()][:10]}
