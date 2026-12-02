@@ -97,7 +97,11 @@ def test_markdown_pdf_is_a_real_pdf_with_korean_text():
 @pytest.mark.skipif(pdf_font() is None, reason="no Korean-capable font on this host")
 def test_office_and_html_pdf_and_long_documents_paginate():
     response = _upload("/api/v1/render/pdf/file", "r.docx", _docx(), title="기술 보고서")
-    assert response.status_code == 200 and response.headers["x-pdf-fidelity"] == "structured"
+    # WO-R33: LibreOffice gives the real layout where installed; otherwise the complete structured content
+    from app.verification.renderers import soffice_info
+
+    expected = "layout" if soffice_info().available else "structured"
+    assert response.status_code == 200 and response.headers["x-pdf-fidelity"] == expected
     with pymupdf.open(stream=response.content, filetype="pdf") as document:
         assert "처리량은 분당 1,250건입니다." in "".join(page.get_text().replace("\xa0", " ") for page in document)
     html = "<html><body><h1>제목</h1><script>alert(1)</script><p onclick='x()'>본문</p></body></html>"
