@@ -103,7 +103,8 @@ def test_office_and_html_pdf_and_long_documents_paginate():
     expected = "layout" if soffice_info().available else "structured"
     assert response.status_code == 200 and response.headers["x-pdf-fidelity"] == expected
     with pymupdf.open(stream=response.content, filetype="pdf") as document:
-        assert "처리량은 분당 1,250건입니다." in "".join(page.get_text().replace("\xa0", " ") for page in document)
+        # LibreOffice places glyphs one by one, so extracted text may lose spaces: compare without them
+        assert "처리량은분당1,250건입니다." in "".join("".join(page.get_text().split()) for page in document)
     html = "<html><body><h1>제목</h1><script>alert(1)</script><p onclick='x()'>본문</p></body></html>"
     page = client.post("/api/v1/render/pdf", json={"format": "html", "content": html}, headers=H)
     with pymupdf.open(stream=page.content, filetype="pdf") as document:
