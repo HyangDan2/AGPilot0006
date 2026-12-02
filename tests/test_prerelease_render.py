@@ -87,7 +87,7 @@ def test_markdown_pdf_is_a_real_pdf_with_korean_text():
     assert response.status_code == 200 and response.headers["content-type"] == "application/pdf"
     assert response.content.startswith(b"%PDF-") and int(response.headers["x-pdf-pages"]) >= 1
     with pymupdf.open(stream=response.content, filetype="pdf") as document:
-        text = "".join(page.get_text() for page in document)
+        text = "".join(page.get_text().replace("\xa0", " ") for page in document)
         fonts = {font[3] for page in document for font in page.get_fonts()}
     assert "분석 보고서" in text and "1,250건/분" in text and "120ms" in text
     assert fonts, "the Korean font is embedded"
@@ -99,11 +99,11 @@ def test_office_and_html_pdf_and_long_documents_paginate():
     response = _upload("/api/v1/render/pdf/file", "r.docx", _docx(), title="기술 보고서")
     assert response.status_code == 200 and response.headers["x-pdf-fidelity"] == "structured"
     with pymupdf.open(stream=response.content, filetype="pdf") as document:
-        assert "처리량은 분당 1,250건입니다." in "".join(page.get_text() for page in document)
+        assert "처리량은 분당 1,250건입니다." in "".join(page.get_text().replace("\xa0", " ") for page in document)
     html = "<html><body><h1>제목</h1><script>alert(1)</script><p onclick='x()'>본문</p></body></html>"
     page = client.post("/api/v1/render/pdf", json={"format": "html", "content": html}, headers=H)
     with pymupdf.open(stream=page.content, filetype="pdf") as document:
-        text = document[0].get_text()
+        text = document[0].get_text().replace("\xa0", " ")
     assert "본문" in text and "alert" not in text
     long_text = "\n\n".join(f"{i}번째 문단입니다." for i in range(600))
     long_pdf = client.post("/api/v1/render/pdf", json={"format": "markdown", "content": long_text}, headers=H)

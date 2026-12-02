@@ -52,7 +52,7 @@ def _docx(paragraphs=2100, table_rows=0) -> bytes:
 
 def _pdf_text(data: bytes) -> str:
     with pymupdf.open(stream=data, filetype="pdf") as document:
-        return "\n".join(page.get_text("text") for page in document)
+        return "\n".join(page.get_text("text").replace("\xa0", " ") for page in document)
 
 
 def _export(name, data, **form):
