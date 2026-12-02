@@ -116,7 +116,7 @@ def test_capture_reports_provenance_and_never_substitutes_structured_preview(mon
 def test_html_layout_capture_with_network_blocked():
     html = "<html><body><h1>Hello</h1><img src='https://example.com/x.png'></body></html>"
     result = capture(html.encode(), "page.html", max_pages=2)
-    assert result.fidelity == "layout" and result.pages and result.renderer["name"] == "chromium"
+    assert result.fidelity == "layout" and result.pages and result.renderer["name"] == "chromium", result.limitation
 
 
 def test_deterministic_checks_find_layout_and_formula_problems():
@@ -174,7 +174,11 @@ def test_capture_api_and_url_allowlist():
                            data={"max_pages": "2"})
     assert response.status_code == 200, response.text
     body = response.json()
-    assert body["fidelity"] == "export" and body["checks"][0]["id"] == "non_empty"
+    assert body["checks"][0]["id"] == "non_empty"
+    if pdf_font() is None:  # no Korean font: an honest "unavailable", never an error or a stand-in
+        assert body["fidelity"] == "none" and body["limitation"] and body["pages"] == []
+    else:
+        assert body["fidelity"] == "export" and body["pages"]
     assert client.post("/api/v1/verification/capture/url", headers=H, json={"url": "https://example.com"}).status_code == 403
     caps = client.get("/api/v1/verification/capabilities", headers=H).json()
     assert set(caps["renderers"]) == {"libreoffice", "chromium", "pymupdf"} and "vision" in caps

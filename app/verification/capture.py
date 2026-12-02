@@ -104,9 +104,16 @@ def capture(data: bytes, name: str, *, max_pages: int = 12, max_px: int = 1600, 
         if kind in ("markdown", "text"):
             from app.api.v1.render import html_to_pdf, markdown_to_html
 
+            from fastapi import HTTPException
+
             text = data.decode("utf-8", errors="replace")
             body = markdown_to_html(text) if kind == "markdown" else "<pre>" + _escape(text) + "</pre>"
-            pdf = html_to_pdf(body, PurePosixPath(name).stem)
+            try:
+                pdf = html_to_pdf(body, PurePosixPath(name).stem)
+            except HTTPException as exc:  # e.g. no Korean-capable font: say so, do not fail the capture
+                detail = exc.detail if isinstance(exc.detail, dict) else {"code": "render_failed"}
+                return done(CaptureResult(kind, "unavailable", "none", {"name": "agtools-pdf-story", "error": detail.get("code")},
+                                          digest, limitation=str(detail.get("message") or detail.get("code"))))
             return from_pdf(pdf, "export", "export", {"name": "agtools-pdf-story", "version": _pymupdf_version()})
         if kind == "image":
             page = renderers.image_page(data, max_px=max_px)

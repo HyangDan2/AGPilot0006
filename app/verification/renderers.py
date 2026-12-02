@@ -93,6 +93,11 @@ def chromium_info() -> RendererInfo:
     return RendererInfo("chromium", False, reason="chromium_not_installed")
 
 
+def _tail(stderr: bytes) -> str:
+    lines = [line for line in (stderr or b"").decode("utf-8", "replace").splitlines() if line.strip()]
+    return " | ".join(lines[-3:])[:300]
+
+
 def office_to_pdf(data: bytes, suffix: str) -> bytes:
     info = soffice_info()
     if not info.available:
@@ -136,11 +141,11 @@ def html_to_pdf_browser(html_text: str, *, allow_network: bool = False) -> bytes
             cmd.append("--host-resolver-rules=MAP * ~NOTFOUND")
         cmd.append(page.as_uri())
         try:
-            subprocess.run(cmd, capture_output=True, timeout=BROWSER_TIMEOUT, check=False)
+            done = subprocess.run(cmd, capture_output=True, timeout=BROWSER_TIMEOUT, check=False)
         except subprocess.TimeoutExpired as exc:
             raise RenderError("render_timeout", "chromium") from exc
         if not target.is_file() or target.stat().st_size == 0:
-            raise RenderError("render_failed", "chromium produced no PDF")
+            raise RenderError("render_failed", "chromium produced no PDF: " + _tail(done.stderr))
         return target.read_bytes()
 
 
@@ -154,11 +159,11 @@ def url_screenshot(url: str, *, width: int = 1280, height: int = 900) -> bytes:
         cmd = _chromium_base(info, work_path) + [f"--screenshot={target}", f"--window-size={int(width)},{int(height)}",
                                                   "--virtual-time-budget=4000", url]
         try:
-            subprocess.run(cmd, capture_output=True, timeout=BROWSER_TIMEOUT, check=False)
+            done = subprocess.run(cmd, capture_output=True, timeout=BROWSER_TIMEOUT, check=False)
         except subprocess.TimeoutExpired as exc:
             raise RenderError("render_timeout", "chromium") from exc
         if not target.is_file() or target.stat().st_size == 0:
-            raise RenderError("render_failed", "chromium produced no screenshot")
+            raise RenderError("render_failed", "chromium produced no screenshot: " + _tail(done.stderr))
         return target.read_bytes()
 
 
