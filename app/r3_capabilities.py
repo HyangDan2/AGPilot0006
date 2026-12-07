@@ -347,6 +347,7 @@ def _spec(
     aliases: Sequence[Tuple[str, str]] = (),
     path_params: Optional[Mapping[str, str]] = None,
     manifest_exposed: bool = False,
+    evidence: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Build one catalog entry (the unified spec plus AGTools transport details)."""
     return {
@@ -378,6 +379,7 @@ def _spec(
             "path_params": dict(path_params or {}),
             "description": description,
             "manifest_exposed": bool(manifest_exposed),
+            **({"evidence": dict(evidence)} if evidence else {}),
         },
     }
 
@@ -1672,6 +1674,12 @@ _CATALOG: Tuple[Dict[str, Any], ...] = (
     _spec(
         name="office.xlsx.analyze",
         manifest_exposed=True,
+        evidence={
+            "kind": "workspace_file",
+            "id_field": "file_ref",
+            "argument_fields": ["file_ref"],
+            "text_fields": ["sheet", "columns", "stats", "summary", "sheets", "tables", "result"],
+        },
         namespace="agtools",
         capability="office.xlsx.analyze",
         permission="read",
@@ -1713,6 +1721,12 @@ _CATALOG: Tuple[Dict[str, Any], ...] = (
     _spec(
         name="office.docx.compare",
         manifest_exposed=True,
+        evidence={
+            "kind": "workspace_file",
+            "id_field": "base_ref",
+            "argument_fields": ["base_ref", "target_ref"],
+            "text_fields": ["added", "removed", "similarity", "summary", "diffs", "changes", "result"],
+        },
         namespace="agtools",
         capability="office.docx.compare",
         permission="read",
@@ -2279,6 +2293,7 @@ def project_canonical_manifest_tools() -> List[Dict[str, Any]]:
                 "input_schema": flat_schema,
                 "output_schema": copy.deepcopy(dict(spec["output_schema"])),
                 "error_contract": copy.deepcopy(dict(spec["error_contract"])),
+                **({"evidence": copy.deepcopy(dict(binding["evidence"]))} if binding.get("evidence") else {}),
                 "endpoint": {
                     "method": str(binding["method"]).upper(),
                     "path": str(binding["path"]),
