@@ -47,82 +47,6 @@ router = APIRouter(tags=["R3 Office Capability"])
 
 R3_OFFICE_CONTRACT = "r3-office/v1"
 
-PROVIDED: Dict[str, Dict[str, Any]] = {
-    "office.xlsx.analyze": {
-        "status": "provided", "method": "POST", "endpoint": "/api/v1/xlsx/analyze",
-        "contract": R3_OFFICE_CONTRACT, "version": "1.0.0",
-        "permission": "read", "side_effect": "read", "approval_required": False, "timeout_seconds": 30.0,
-        "description": "Analyze a spreadsheet/table file and return summary statistics (count, sum, mean, min, max).",
-        "note": "Statistics over a stored workbook; cached values are read, formulas are not recalculated.",
-        "input_schema": {
-            "type": "object",
-            "properties": {
-                "file_ref": {"type": "string", "description": "Path or document ID of spreadsheet file"},
-                "operations": {
-                    "type": "array",
-                    "items": {"type": "string"},
-                    "description": "Operations to run (default: ['summary'])",
-                },
-            },
-            "required": ["file_ref"],
-        },
-        "output_schema": {"type": "object"},
-        "error_contract": {
-            "retryable_codes": ["transient_backend", "timeout"],
-            "terminal_codes": ["file_not_found", "invalid_arguments"],
-        },
-    },
-    "office.docx.compare": {
-        "status": "provided", "method": "POST", "endpoint": "/api/v1/docx/compare",
-        "contract": R3_OFFICE_CONTRACT, "version": "1.0.0",
-        "permission": "read", "side_effect": "read", "approval_required": False, "timeout_seconds": 30.0,
-        "description": "Compare two DOCX revisions and return added/removed paragraphs.",
-        "note": "Paragraph-level (or run-level) text comparison of two stored DOCX revisions.",
-        "input_schema": {
-            "type": "object",
-            "properties": {
-                "base_ref": {"type": "string", "description": "Path or document ID of older/base revision"},
-                "target_ref": {"type": "string", "description": "Path or document ID of newer/target revision"},
-            },
-            "required": ["base_ref", "target_ref"],
-        },
-        "output_schema": {
-            "type": "object",
-            "properties": {"added": {"type": "array"}, "removed": {"type": "array"}},
-        },
-        "error_contract": {
-            "retryable_codes": ["transient_backend", "timeout", "temporarily_unavailable"],
-            "terminal_codes": ["file_not_found", "invalid_arguments"],
-        },
-    },
-    "office.pptx.generate": {
-        "status": "provided", "method": "POST", "endpoint": "/api/v1/pptx/generate",
-        "contract": R3_OFFICE_CONTRACT, "version": "1.0.0",
-        "permission": "write", "side_effect": "write", "approval_required": False, "timeout_seconds": 30.0,
-        "description": "Generate a slide deck (.pptx) from a title and slide definitions.",
-        "note": "Creates a new deck document; a template's masters, layouts and theme are kept.",
-        "input_schema": {
-            "type": "object",
-            "properties": {
-                "title": {"type": "string", "description": "Deck title"},
-                "slides": {
-                    "type": "array",
-                    "items": {"type": "object"},
-                    "description": "List of slide objects with title/bullets",
-                },
-                "template": {"type": "string", "description": "Optional template name"},
-                "output_path": {"type": "string", "description": "Optional target workspace file path (e.g. decks/roadmap.pptx)"},
-            },
-            "required": ["title"],
-        },
-        "output_schema": {"type": "object"},
-        "error_contract": {
-            "retryable_codes": [],
-            "terminal_codes": ["template_not_found", "invalid_arguments"],
-        },
-    },
-}
-
 
 def caller_context(
     caller: CallerContext = Depends(get_current_caller),
@@ -203,12 +127,13 @@ def _params(payload: Any, capability: str) -> Dict[str, Any]:
 
 @router.get("/r3/office/capabilities")
 def office_capabilities(caller: CallerContext = Depends(caller_context)):
-    """What AGTools serves to the R3 adapter, and what AGCore serves instead."""
+    """Read-only projection from ``app.r3_capabilities._CATALOG`` (Sole Manifest source)."""
+    from app.r3_capabilities import project_r3_office_capabilities
 
     return {
         "contract": R3_OFFICE_CONTRACT,
         "service": "agtools",
-        "capabilities": [{"capability": name, **detail} for name, detail in PROVIDED.items()],
+        "capabilities": project_r3_office_capabilities(R3_OFFICE_CONTRACT),
         "elsewhere": [
             {"capability": "workspace.rag.search", "service": "agcore"},
             {"capability": "workspace.file.write", "service": "agcore"},

@@ -275,33 +275,10 @@ def test_every_shared_capability_has_a_live_route_after_int01():
 
 
 def _agcore_v1_tool_names() -> set[str]:
-    """Read ``DEFAULT_TOOLS`` names out of ``tool_manifest.py`` without importing it.
-
-    Importing the module pulls in the embedding service (and its numpy dependency),
-    which this unit test deliberately does not require.
-    """
-    source = Path(caps.__file__).resolve().parent / "api" / "v1" / "tool_manifest.py"
-    tree = ast.parse(source.read_text(encoding="utf-8"))
-    for node in tree.body:
-        if isinstance(node, ast.Assign):
-            targets = {t.id for t in node.targets if isinstance(t, ast.Name)}
-        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
-            targets = {node.target.id}
-        else:
-            continue
-        if "DEFAULT_TOOLS" not in targets:
-            continue
-        assert isinstance(node.value, ast.List), "DEFAULT_TOOLS must stay a literal list"
-        names = set()
-        for element in node.value.elts:
-            assert isinstance(element, ast.Dict)
-            keys = [k.value for k in element.keys if isinstance(k, ast.Constant)]
-            values = dict(zip(keys, element.values))
-            name = values.get("name")
-            assert isinstance(name, ast.Constant) and isinstance(name.value, str)
-            names.add(name.value)
-        return names
-    raise AssertionError("DEFAULT_TOOLS not found in app/api/v1/tool_manifest.py")
+    """Read the canonical /tools/manifest tool names projected from r3_capabilities._CATALOG."""
+    projected = caps.project_canonical_manifest_tools()
+    assert projected, "project_canonical_manifest_tools() must not be empty"
+    return {item["name"] for item in projected}
 
 
 def test_agcore_v1_tool_manifest_names_are_a_subset():

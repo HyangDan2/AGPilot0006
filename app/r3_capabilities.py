@@ -1775,7 +1775,11 @@ _CATALOG: Tuple[Dict[str, Any], ...] = (
                 "params": {
                     "type": "object",
                     "properties": {
-                        "file_ref": _DK_DOC_ID_IN["document_id"],
+                        "file_ref": {
+                            **_DK_DOC_ID_IN["document_id"],
+                            "description": "Workspace relative file path or AGTools document ID.",
+                            "x-workspace-ref": {"content_field": "file_content_base64"},
+                        },
                         "sheet": {"type": "string", "description": "Sheet name; defaults to the first sheet."},
                         "operations": {"type": "array", "items": {"type": "string", "enum": ["summary"]}},
                     },
@@ -1811,8 +1815,16 @@ _CATALOG: Tuple[Dict[str, Any], ...] = (
                 "params": {
                     "type": "object",
                     "properties": {
-                        "base_ref": _DK_DOC_ID_IN["document_id"],
-                        "target_ref": _DK_DOC_ID_IN["document_id"],
+                        "base_ref": {
+                            **_DK_DOC_ID_IN["document_id"],
+                            "description": "Workspace relative path or AGTools document ID of older/base revision.",
+                            "x-workspace-ref": {"content_field": "base_content_base64"},
+                        },
+                        "target_ref": {
+                            **_DK_DOC_ID_IN["document_id"],
+                            "description": "Workspace relative path or AGTools document ID of newer/target revision.",
+                            "x-workspace-ref": {"content_field": "target_content_base64"},
+                        },
                         "granularity": {"type": "string", "enum": ["paragraph", "run"], "default": "paragraph"},
                     },
                     "required": ["base_ref", "target_ref"],
@@ -1863,13 +1875,25 @@ _CATALOG: Tuple[Dict[str, Any], ...] = (
                             },
                         },
                         "template_ref": _DK_DOC_ID_IN["document_id"],
+                        "output_path": {
+                            "type": "string",
+                            "description": "Optional target workspace file path (e.g. decks/roadmap.pptx).",
+                        },
                     },
                     "required": ["title"],
                 },
             },
             "required": ["params"],
         },
-        output_schema=_R3_OFFICE_OUT,
+        output_schema={
+            **_R3_OFFICE_OUT,
+            "x-workspace-artifact": {
+                "content_field": "content_base64",
+                "path_field": "output_path",
+                "fallback_name_field": "name",
+                "mime_type_field": "mime_type",
+            },
+        },
         method="POST",
         path="/api/v1/pptx/generate",
         request_body="json",
@@ -2277,3 +2301,114 @@ def check_route_coverage(
         sorted(key for key in declared_keys if key not in set(claimed) and ADMIN_PATH_MARKER not in key.split(" ", 1)[1])
     )
     return RouteCoverage(missing=missing, uncovered=uncovered, admin_excluded=admin_excluded, duplicates=duplicates)
+
+
+# --------------------------------------------------------------------------- #
+# WO-R36-PRE STEP 2-B: Single Canonical Manifest Projections from _CATALOG
+# --------------------------------------------------------------------------- #
+
+#: Standard AGTools capability names exposed on GET /api/v1/tools/manifest.
+#: Zero duplicated schemas: every field is projected directly from _CATALOG.
+CANONICAL_MANIFEST_TOOL_NAMES: Tuple[str, ...] = (
+    "web.search",
+    "web.fetch",
+    "document.get_outline",
+    "document.search",
+    "document.read_chunk",
+    "docx.to_markdown",
+    "docx.from_markdown",
+    "office.xlsx.analyze",
+    "office.docx.compare",
+    "office.pptx.generate",
+)
+
+R3_OFFICE_CAPABILITY_NAMES: Tuple[str, ...] = (
+    "office.xlsx.analyze",
+    "office.docx.compare",
+    "office.pptx.generate",
+)
+
+
+def _flatten_params_schema(schema: Mapping[str, Any]) -> Dict[str, Any]:
+    """Unwrap r3-office ``{capability, params: {...}}`` envelope schema into flat tool parameters."""
+    props = schema.get("properties")
+    if isinstance(props, Mapping) and "params" in props and isinstance(props["params"], Mapping):
+        inner = props["params"]
+        if inner.get("type") == "object":
+            return copy.deepcopy(dict(inner))
+    return copy.deepcopy(dict(schema))
+
+
+def project_canonical_manifest_tools(
+    tool_names: Sequence[str] = CANONICAL_MANIFEST_TOOL_NAMES,
+) -> List[Dict[str, Any]]:
+    """Project the single canonical AGTools HTTP tool manifest strictly from ``_CATALOG``."""
+    by_name = {entry["spec"]["name"]: entry for entry in _CATALOG}
+    projected: List[Dict[str, Any]] = []
+    for name in tool_names:
+        entry = by_name.get(name)
+        if entry is None:
+            continue
+        spec = entry["spec"]
+        binding = entry["binding"]
+        flat_schema = _flatten_params_schema(spec["input_schema"])
+        side_effect = str(spec["side_effect"])
+        category = name.split(".", 1)[0] if "." in name else "agtools"
+        projected.append(
+            {
+                "name": name,
+                "capability": str(spec["capability"]),
+                "category": category,
+                "kind": "http",
+                "version": str(spec["version"]),
+                "default_enabled": True,
+                "is_read_only": side_effect in ("none", "read"),
+                "permission": str(spec["permission"]),
+                "side_effect": side_effect,
+                "approval_required": bool(spec["approval_required"]),
+                "description": str(spec["description"]),
+                "parameters": flat_schema,
+                "input_schema": flat_schema,
+                "output_schema": copy.deepcopy(dict(spec["output_schema"])),
+                "error_contract": copy.deepcopy(dict(spec["error_contract"])),
+                "endpoint": {
+                    "method": str(binding["method"]).upper(),
+                    "path": str(binding["path"]),
+                    "timeout_seconds": float(spec["timeout_seconds"]),
+                },
+            }
+        )
+    return projected
+
+
+def project_r3_office_capabilities(contract: str = "r3-office/v1") -> List[Dict[str, Any]]:
+    """Project ``/api/v1/r3/office/capabilities`` strictly from ``_CATALOG`` (zero PROVIDED duplication)."""
+    by_name = {entry["spec"]["name"]: entry for entry in _CATALOG}
+    items: List[Dict[str, Any]] = []
+    for cap_name in R3_OFFICE_CAPABILITY_NAMES:
+        entry = by_name.get(cap_name)
+        if entry is None:
+            continue
+        spec = entry["spec"]
+        binding = entry["binding"]
+        flat_schema = _flatten_params_schema(spec["input_schema"])
+        items.append(
+            {
+                "capability": cap_name,
+                "name": cap_name,
+                "status": "provided",
+                "method": str(binding["method"]).upper(),
+                "endpoint": str(binding["path"]),
+                "contract": contract,
+                "version": str(spec["version"]),
+                "permission": str(spec["permission"]),
+                "side_effect": str(spec["side_effect"]),
+                "approval_required": bool(spec["approval_required"]),
+                "timeout_seconds": float(spec["timeout_seconds"]),
+                "description": str(spec["description"]),
+                "input_schema": flat_schema,
+                "output_schema": copy.deepcopy(dict(spec["output_schema"])),
+                "error_contract": copy.deepcopy(dict(spec["error_contract"])),
+            }
+        )
+    return items
