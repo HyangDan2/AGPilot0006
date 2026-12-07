@@ -49,7 +49,6 @@ __all__ = [
     "SIDE_EFFECTS",
     "PERMISSIONS",
     "ERROR_CONTRACTS",
-    "SHARED_CAPABILITY_INTERFACE",
     "RouteCoverage",
     "list_r3_capabilities",
     "list_r3_capability_bindings",
@@ -57,6 +56,7 @@ __all__ = [
     "get_r3_capability",
     "find_capabilities",
     "capability_coverage",
+    "project_canonical_manifest_tools",
     "collect_api_prefix",
     "collect_declared_routes",
     "check_route_coverage",
@@ -187,71 +187,6 @@ ERROR_CONTRACTS: Mapping[str, Dict[str, Any]] = {
         "note": "dk/v1 (`/api/v1/knowledge/*`): the failure body is always {\"error\": {...}}. A degraded search is a 200 with degraded=true and degradation_reason, never an error.",
     },
 }
-
-#: R3 shared capability interface (AGCore R3 ``OFFICE_CAPABILITIES`` in
-#: ``app/workflow/office_adapter.py``) and how far AGTools satisfies it. Anything
-#: marked ``not_provided`` must be served by the R3 Mock adapter until a runtime
-#: provider exists.
-#:
-#: INT-01 revision: every one of the five capabilities now has a live route, so all
-#: five report ``provided``. Four are served by this service (``service == "agtools"``,
-#: ``provider`` names the catalog tool and ``method``/``endpoint`` the binding the R3
-#: runtime adapter calls). ``workspace.file.write`` is served by AGCore's R2.1
-#: ``r3-office/v1`` bridge (AGPilot0005 ``8fbc0fd``, ``POST /api/v1/workspace/files``);
-#: it stays ``provided`` here because the platform provides it, with
-#: ``service == "agcore"`` so a consumer points at the right service instead of this one.
-SHARED_CAPABILITY_INTERFACE: Tuple[Dict[str, Any], ...] = (
-    {
-        "capability": "workspace.rag.search",
-        "status": "provided",
-        "service": "agtools",
-        "provider": "document.search",
-        "method": "POST",
-        "endpoint": "/api/v1/documents/{id}/search",
-        "runtime": "R2.1 hybrid retrieval (SQLite FTS5/BM25 + vector index, reciprocal-rank fusion)",
-        "note": "Scoped to a single parsed document. Workspace-wide retrieval is AGCore's (POST /api/v1/knowledge/search).",
-    },
-    {
-        "capability": "office.docx.compare",
-        "status": "provided",
-        "service": "agtools",
-        "provider": "office.docx.compare",
-        "method": "POST",
-        "endpoint": "/api/v1/docx/compare",
-        "runtime": "R2.1 r3-office/v1 bridge over the DOCX engine (paragraph- or run-level text comparison)",
-        "note": "Compares two stored DOCX revisions the caller owns; returns added/removed lines and a similarity ratio.",
-    },
-    {
-        "capability": "office.xlsx.analyze",
-        "status": "provided",
-        "service": "agtools",
-        "provider": "office.xlsx.analyze",
-        "method": "POST",
-        "endpoint": "/api/v1/xlsx/analyze",
-        "runtime": "R2.1 r3-office/v1 bridge over the XLSX engine (row/column counts, per-column summary statistics)",
-        "note": "Reads cached cell values; formulas are not recalculated. XLSX is an accepted dk/v1 upload type from R2.1 on.",
-    },
-    {
-        "capability": "office.pptx.generate",
-        "status": "provided",
-        "service": "agtools",
-        "provider": "office.pptx.generate",
-        "method": "POST",
-        "endpoint": "/api/v1/pptx/generate",
-        "runtime": "R2.1 r3-office/v1 bridge (slide blocks to a stored PPTX document; template masters kept)",
-        "note": "Creates a new deck document in AGTools storage; a template's layouts and theme are preserved.",
-    },
-    {
-        "capability": "workspace.file.write",
-        "status": "provided",
-        "service": "agcore",
-        "provider": "knowledge.r3_bridge.write_workspace_file",
-        "method": "POST",
-        "endpoint": "/api/v1/workspace/files",
-        "runtime": "AGCore R2.1 r3-office/v1 bridge (AGPilot0005 8fbc0fd) over the managed workspace runtime",
-        "note": "AGTools cannot write into a managed workspace; AGCore's bridge does, into a workspace the caller owns (overwrite defaults to false). Point the R3 adapter at AGCore for this capability.",
-    },
-)
 
 #: Admin console surfaces are deliberately excluded from the R3 capability
 #: manifest: they hold embedding/search configuration, are bound to the
@@ -411,6 +346,7 @@ def _spec(
     response_content_type: str = "application/json",
     aliases: Sequence[Tuple[str, str]] = (),
     path_params: Optional[Mapping[str, str]] = None,
+    manifest_exposed: bool = False,
 ) -> Dict[str, Any]:
     """Build one catalog entry (the unified spec plus AGTools transport details)."""
     return {
@@ -441,6 +377,7 @@ def _spec(
             "aliases": [{"method": m, "path": p} for m, p in aliases],
             "path_params": dict(path_params or {}),
             "description": description,
+            "manifest_exposed": bool(manifest_exposed),
         },
     }
 
@@ -520,6 +457,7 @@ _CATALOG: Tuple[Dict[str, Any], ...] = (
     ),
     _spec(
         name="document.get_outline",
+        manifest_exposed=True,
         namespace="agtools",
         capability="document.structure.outline",
         permission="read",
@@ -675,6 +613,7 @@ _CATALOG: Tuple[Dict[str, Any], ...] = (
     ),
     _spec(
         name="document.read_chunk",
+        manifest_exposed=True,
         namespace="agtools",
         capability="document.chunk.read",
         permission="read",
@@ -792,6 +731,7 @@ _CATALOG: Tuple[Dict[str, Any], ...] = (
     ),
     _spec(
         name="document.search",
+        manifest_exposed=True,
         namespace="agtools",
         capability="workspace.rag.search",
         permission="read",
@@ -850,6 +790,7 @@ _CATALOG: Tuple[Dict[str, Any], ...] = (
     ),
     _spec(
         name="docx.to_markdown",
+        manifest_exposed=True,
         namespace="agtools",
         capability="document.convert.docx_to_markdown",
         permission="read",
@@ -941,6 +882,7 @@ _CATALOG: Tuple[Dict[str, Any], ...] = (
     ),
     _spec(
         name="docx.from_markdown",
+        manifest_exposed=True,
         namespace="agtools",
         capability="document.convert.markdown_to_docx",
         permission="write",
@@ -1014,6 +956,7 @@ _CATALOG: Tuple[Dict[str, Any], ...] = (
     ),
     _spec(
         name="web.search",
+        manifest_exposed=True,
         namespace="agtools",
         capability="web.search",
         permission="write",
@@ -1069,6 +1012,7 @@ _CATALOG: Tuple[Dict[str, Any], ...] = (
     ),
     _spec(
         name="web.fetch",
+        manifest_exposed=True,
         namespace="agtools",
         capability="web.fetch",
         permission="write",
@@ -1726,37 +1670,8 @@ _CATALOG: Tuple[Dict[str, Any], ...] = (
         document_scoped=False,
     ),
     _spec(
-        name="office.capabilities",
-        namespace="agtools",
-        capability="r3.office.surface.read",
-        permission="read",
-        side_effect="read",
-        timeout_seconds=10,
-        error_contract=_HTTP_ERROR,
-        approval_required=False,
-        description=(
-            "Read the r3-office/v1 surface: which of the three Office capabilities this service serves, with the "
-            "method and route of each, and which capabilities AGCore serves instead."
-        ),
-        input_schema={"type": "object", "properties": {}},
-        output_schema={
-            "type": "object",
-            "properties": {
-                "contract": {"type": "string"},
-                "service": {"type": "string"},
-                "capabilities": {"type": "array", "items": {"type": "object"}},
-                "elsewhere": {"type": "array", "items": {"type": "object"}},
-            },
-            "required": ["contract", "capabilities", "elsewhere"],
-        },
-        method="GET",
-        path="/api/v1/r3/office/capabilities",
-        request_body="none",
-        response_body="json",
-        document_scoped=False,
-    ),
-    _spec(
         name="office.xlsx.analyze",
+        manifest_exposed=True,
         namespace="agtools",
         capability="office.xlsx.analyze",
         permission="read",
@@ -1797,6 +1712,7 @@ _CATALOG: Tuple[Dict[str, Any], ...] = (
     ),
     _spec(
         name="office.docx.compare",
+        manifest_exposed=True,
         namespace="agtools",
         capability="office.docx.compare",
         permission="read",
@@ -1841,6 +1757,7 @@ _CATALOG: Tuple[Dict[str, Any], ...] = (
     ),
     _spec(
         name="office.pptx.generate",
+        manifest_exposed=True,
         namespace="agtools",
         capability="office.pptx.generate",
         permission="write",
@@ -2142,7 +2059,18 @@ def find_capabilities(
 
 def capability_coverage() -> List[Dict[str, Any]]:
     """Return the R3 shared-capability interface coverage of this service."""
-    return [dict(item) for item in SHARED_CAPABILITY_INTERFACE]
+    return [
+        {
+            "capability": entry["spec"]["capability"],
+            "status": "provided",
+            "service": PROVIDER,
+            "provider": entry["spec"]["name"],
+            "method": entry["binding"]["method"],
+            "endpoint": entry["binding"]["path"],
+        }
+        for entry in _CATALOG
+        if entry["binding"].get("manifest_exposed")
+    ]
 
 
 def capability_manifest() -> Dict[str, Any]:
@@ -2304,33 +2232,12 @@ def check_route_coverage(
 
 
 # --------------------------------------------------------------------------- #
-# WO-R36-PRE STEP 2-B: Single Canonical Manifest Projections from _CATALOG
+# WO-R36-PRE-FINAL: Sole Canonical Manifest Projection strictly from _CATALOG
 # --------------------------------------------------------------------------- #
-
-#: Standard AGTools capability names exposed on GET /api/v1/tools/manifest.
-#: Zero duplicated schemas: every field is projected directly from _CATALOG.
-CANONICAL_MANIFEST_TOOL_NAMES: Tuple[str, ...] = (
-    "web.search",
-    "web.fetch",
-    "document.get_outline",
-    "document.search",
-    "document.read_chunk",
-    "docx.to_markdown",
-    "docx.from_markdown",
-    "office.xlsx.analyze",
-    "office.docx.compare",
-    "office.pptx.generate",
-)
-
-R3_OFFICE_CAPABILITY_NAMES: Tuple[str, ...] = (
-    "office.xlsx.analyze",
-    "office.docx.compare",
-    "office.pptx.generate",
-)
 
 
 def _flatten_params_schema(schema: Mapping[str, Any]) -> Dict[str, Any]:
-    """Unwrap r3-office ``{capability, params: {...}}`` envelope schema into flat tool parameters."""
+    """Unwrap ``{capability, params: {...}}`` envelope schema into flat tool parameters."""
     props = schema.get("properties")
     if isinstance(props, Mapping) and "params" in props and isinstance(props["params"], Mapping):
         inner = props["params"]
@@ -2339,18 +2246,19 @@ def _flatten_params_schema(schema: Mapping[str, Any]) -> Dict[str, Any]:
     return copy.deepcopy(dict(schema))
 
 
-def project_canonical_manifest_tools(
-    tool_names: Sequence[str] = CANONICAL_MANIFEST_TOOL_NAMES,
-) -> List[Dict[str, Any]]:
-    """Project the single canonical AGTools HTTP tool manifest strictly from ``_CATALOG``."""
-    by_name = {entry["spec"]["name"]: entry for entry in _CATALOG}
+def project_canonical_manifest_tools() -> List[Dict[str, Any]]:
+    """Project the single canonical AGTools HTTP tool manifest strictly from ``_CATALOG``.
+
+    Publication is controlled declaratively by ``manifest_exposed=True`` on each ``_CATALOG``
+    entry — zero separate name lists, zero duplicated schemas.
+    """
     projected: List[Dict[str, Any]] = []
-    for name in tool_names:
-        entry = by_name.get(name)
-        if entry is None:
+    for entry in _CATALOG:
+        binding = entry["binding"]
+        if not binding.get("manifest_exposed"):
             continue
         spec = entry["spec"]
-        binding = entry["binding"]
+        name = str(spec["name"])
         flat_schema = _flatten_params_schema(spec["input_schema"])
         side_effect = str(spec["side_effect"])
         category = name.split(".", 1)[0] if "." in name else "agtools"
@@ -2379,36 +2287,3 @@ def project_canonical_manifest_tools(
             }
         )
     return projected
-
-
-def project_r3_office_capabilities(contract: str = "r3-office/v1") -> List[Dict[str, Any]]:
-    """Project ``/api/v1/r3/office/capabilities`` strictly from ``_CATALOG`` (zero PROVIDED duplication)."""
-    by_name = {entry["spec"]["name"]: entry for entry in _CATALOG}
-    items: List[Dict[str, Any]] = []
-    for cap_name in R3_OFFICE_CAPABILITY_NAMES:
-        entry = by_name.get(cap_name)
-        if entry is None:
-            continue
-        spec = entry["spec"]
-        binding = entry["binding"]
-        flat_schema = _flatten_params_schema(spec["input_schema"])
-        items.append(
-            {
-                "capability": cap_name,
-                "name": cap_name,
-                "status": "provided",
-                "method": str(binding["method"]).upper(),
-                "endpoint": str(binding["path"]),
-                "contract": contract,
-                "version": str(spec["version"]),
-                "permission": str(spec["permission"]),
-                "side_effect": str(spec["side_effect"]),
-                "approval_required": bool(spec["approval_required"]),
-                "timeout_seconds": float(spec["timeout_seconds"]),
-                "description": str(spec["description"]),
-                "input_schema": flat_schema,
-                "output_schema": copy.deepcopy(dict(spec["output_schema"])),
-                "error_contract": copy.deepcopy(dict(spec["error_contract"])),
-            }
-        )
-    return items

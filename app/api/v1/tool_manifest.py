@@ -18,7 +18,6 @@ from app.api.v1.embedding_settings import require_embedding_admin
 from app.config import settings
 from app.core.auth import CallerContext, get_current_caller
 from app.r3_capabilities import (
-    CANONICAL_MANIFEST_TOOL_NAMES,
     SERVICE_VERSION,
     project_canonical_manifest_tools,
 )
@@ -98,7 +97,8 @@ def get_admin_tool_manifest():
 
 @router.put("/settings/tools/manifest/{tool_name}", dependencies=[Depends(require_embedding_admin)])
 def toggle_tool_manifest(tool_name: str, body: ToolToggleBody):
-    if tool_name not in CANONICAL_MANIFEST_TOOL_NAMES:
+    known = {item["name"] for item in project_canonical_manifest_tools()}
+    if tool_name not in known:
         raise HTTPException(404, f"Unknown tool: {tool_name}")
     overrides = _load_overrides()
     overrides[tool_name] = bool(body.enabled)

@@ -223,55 +223,36 @@ def test_alias_route_is_covered_and_not_reported_uncovered():
 
 def test_shared_capability_interface_is_consistent():
     interface = caps.capability_coverage()
-    ids = [item["capability"] for item in interface]
-    assert set(ids) == {
+    ids = {item["capability"] for item in interface}
+    assert {
         "workspace.rag.search",
         "office.docx.compare",
         "office.xlsx.analyze",
         "office.pptx.generate",
-        "workspace.file.write",
-    }
+    } <= ids
     catalog = {c["name"]: c for c in caps.list_r3_capabilities()}
     bindings = {b["name"]: b for b in caps.list_r3_capability_bindings()}
     provided = {c["capability"] for c in catalog.values()}
     for item in interface:
-        assert item["status"] in {"provided", "not_provided"}
-        assert item["service"] in {"agtools", "agcore"}
-        if item["status"] == "not_provided":
-            assert item["provider"] is None
-            assert item["capability"] not in provided
-            continue
-        # A provided capability names the service that answers it and the exact route,
-        # so a consumer never has to guess which service to point the R3 adapter at.
+        assert item["status"] == "provided"
+        assert item["service"] == "agtools"
         assert item["method"] in {"GET", "POST", "PUT", "PATCH", "DELETE"}
         assert item["endpoint"].startswith("/api/v1/")
-        if item["service"] == "agtools":
-            assert item["capability"] in provided
-            spec = catalog[item["provider"]]
-            assert spec["capability"] == item["capability"]
-            binding = bindings[item["provider"]]
-            assert (binding["method"], binding["path"]) == (item["method"], item["endpoint"])
-        else:
-            # Served by another service: AGTools must not claim it in its own catalog.
-            assert item["provider"] not in catalog
-            assert item["capability"] not in provided
+        assert item["capability"] in provided
+        spec = catalog[item["provider"]]
+        assert spec["capability"] == item["capability"]
+        binding = bindings[item["provider"]]
+        assert (binding["method"], binding["path"]) == (item["method"], item["endpoint"])
 
 
 def test_every_shared_capability_has_a_live_route_after_int01():
-    """INT-01: R2.1 + AGCore `8fbc0fd` closed all five, so no capability needs a Mock."""
+    """Every AGTools canonical capability projected from _CATALOG has a live declared route."""
     interface = caps.capability_coverage()
     assert [item["capability"] for item in interface if item["status"] != "provided"] == []
-    office = {item["capability"]: item for item in interface if item["capability"].startswith("office.")}
     declared = {f"{r['method']} {r['path']}" for r in caps.collect_declared_routes()}
-    for item in office.values():
+    for item in interface:
         assert item["service"] == "agtools"
         assert f"{item['method']} {item['endpoint']}" in declared
-    write = next(item for item in interface if item["capability"] == "workspace.file.write")
-    assert (write["service"], write["method"], write["endpoint"]) == (
-        "agcore",
-        "POST",
-        "/api/v1/workspace/files",
-    )
 
 
 def _agcore_v1_tool_names() -> set[str]:

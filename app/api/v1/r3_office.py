@@ -125,22 +125,6 @@ def _params(payload: Any, capability: str) -> Dict[str, Any]:
     return dict(params) if isinstance(params, dict) else dict(payload)
 
 
-@router.get("/r3/office/capabilities")
-def office_capabilities(caller: CallerContext = Depends(caller_context)):
-    """Read-only projection from ``app.r3_capabilities._CATALOG`` (Sole Manifest source)."""
-    from app.r3_capabilities import project_r3_office_capabilities
-
-    return {
-        "contract": R3_OFFICE_CONTRACT,
-        "service": "agtools",
-        "capabilities": project_r3_office_capabilities(R3_OFFICE_CONTRACT),
-        "elsewhere": [
-            {"capability": "workspace.rag.search", "service": "agcore"},
-            {"capability": "workspace.file.write", "service": "agcore"},
-        ],
-    }
-
-
 def _xlsx_stats(path, sheet_name: Optional[str], operations: Sequence[str]) -> Dict[str, Any]:
     workbook = xlsx_engine._load(path, data_only=True)
     name = sheet_name or workbook.sheetnames[0]

@@ -17,6 +17,7 @@ from openpyxl import Workbook
 from pptx import Presentation
 
 from app.api.v1.r3_office import router as r3_office_router
+from app.api.v1.tool_manifest import router as tool_manifest_router
 from app.knowledge.contracts import CreateRequest, format_family
 from app.knowledge.engines import docx_engine, pptx_engine, xlsx_engine
 from app.knowledge.service import KnowledgeService
@@ -43,6 +44,7 @@ def service(tmp_path, monkeypatch):
 def client(service):
     app = FastAPI()
     app.include_router(r3_office_router, prefix="/api/v1")
+    app.include_router(tool_manifest_router, prefix="/api/v1")
     from app.api.v1 import knowledge as knowledge_api
 
     knowledge_api._SERVICES.clear()
@@ -64,14 +66,12 @@ def _create(service, blocks, mime, name, metadata=None):
 
 
 def test_manifest_lists_the_three_office_capabilities(client):
-    body = client.get("/api/v1/r3/office/capabilities").json()
-    assert body["contract"] == "r3-office/v1" and body["service"] == "agtools"
-    provided = {item["capability"]: item for item in body["capabilities"]}
-    assert set(provided) == {"office.xlsx.analyze", "office.docx.compare", "office.pptx.generate"}
-    assert provided["office.xlsx.analyze"]["endpoint"] == "/api/v1/xlsx/analyze"
-    assert {item["capability"] for item in body["elsewhere"]} == {
-        "workspace.rag.search", "workspace.file.write"
-    }
+    body = client.get("/api/v1/tools/manifest").json()
+    assert body["provider"] == "agtools"
+    tools_by_name = {item["name"]: item for item in body["tools"]}
+    assert {"office.xlsx.analyze", "office.docx.compare", "office.pptx.generate"} <= set(tools_by_name)
+    assert tools_by_name["office.xlsx.analyze"]["endpoint"]["path"] == "/api/v1/xlsx/analyze"
+    assert client.get("/api/v1/r3/office/capabilities").status_code == 404
 
 
 def test_xlsx_analyze_returns_real_statistics(client, service):
