@@ -19,8 +19,12 @@ it.
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
+import os
+import tempfile
+from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Sequence
 
 from fastapi import APIRouter, Body, Depends, Header, HTTPException
@@ -107,6 +111,7 @@ PROVIDED: Dict[str, Dict[str, Any]] = {
                     "description": "List of slide objects with title/bullets",
                 },
                 "template": {"type": "string", "description": "Optional template name"},
+                "output_path": {"type": "string", "description": "Optional target workspace file path (e.g. decks/roadmap.pptx)"},
             },
             "required": ["title"],
         },
@@ -252,17 +257,49 @@ def _xlsx_stats(path, sheet_name: Optional[str], operations: Sequence[str]) -> D
     }
 
 
+def _decode_inline_b64(raw_b64: Any, capability: str, field_name: str, suffix: str) -> Path:
+    if not isinstance(raw_b64, str) or not raw_b64.strip():
+        raise HTTPException(status_code=422, detail={"code": "invalid_arguments", "message": f"{capability}: {field_name}"})
+    try:
+        blob = base64.b64decode(raw_b64.strip(), validate=True)
+    except Exception:
+        raise HTTPException(status_code=422, detail={"code": "invalid_arguments", "message": f"{capability}: invalid base64 in {field_name}"}) from None
+    if not blob:
+        raise HTTPException(status_code=422, detail={"code": "invalid_arguments", "message": f"{capability}: empty {field_name}"})
+    fd, tmp_name = tempfile.mkstemp(prefix="agtools_r3_", suffix=suffix)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(blob)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+    return Path(tmp_name)
+
+
 @router.post("/xlsx/analyze")
 def xlsx_analyze(payload: Dict[str, Any] = Body(default={}), caller: CallerContext = Depends(caller_context)):
     params = _params(payload, "office.xlsx.analyze")
+    operations = params.get("operations") or ["summary"]
+    if isinstance(operations, str):
+        operations = [operations]
+    inline_b64 = params.get("file_content_base64")
+    if inline_b64:
+        tmp_path = _decode_inline_b64(inline_b64, "office.xlsx.analyze", "file_content_base64", ".xlsx")
+        try:
+            return _envelope("office.xlsx.analyze", _xlsx_stats(tmp_path, params.get("sheet"), operations))
+        finally:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
     service = get_service()
     document_id = str(_require(params, "file_ref", "office.xlsx.analyze"))
     ref = _owned_ref(service, caller, document_id)
     if format_family(ref.mime_type) is not FormatFamily.XLSX:
         raise HTTPException(status_code=422, detail={"code": "unsupported_format", "message": ref.mime_type})
-    operations = params.get("operations") or ["summary"]
-    if isinstance(operations, str):
-        operations = [operations]
     data, resolved = service.store.read_bytes(document_id)
     path = service.store.revision_path(resolved.document_id, resolved.revision, resolved.name)
     if not path.exists():
@@ -270,15 +307,8 @@ def xlsx_analyze(payload: Dict[str, Any] = Body(default={}), caller: CallerConte
     return _envelope("office.xlsx.analyze", _xlsx_stats(path, params.get("sheet"), operations))
 
 
-def _docx_lines(service: KnowledgeService, caller: CallerContext, document_id: str, granularity: str):
-    ref = _owned_ref(service, caller, document_id)
-    if format_family(ref.mime_type) is not FormatFamily.DOCX:
-        raise HTTPException(status_code=422, detail={"code": "unsupported_format", "message": ref.mime_type})
-    data, resolved = service.store.read_bytes(document_id)
-    path = service.store.revision_path(resolved.document_id, resolved.revision, resolved.name)
-    if not path.exists():
-        path = service._materialise(data, resolved)
-    response = docx_engine.read_path(path, resolved, ReadRequest(document_id=document_id))
+def _docx_lines_from_path(path: Path, resolved_ref: Any, document_id: str, granularity: str) -> List[str]:
+    response = docx_engine.read_path(path, resolved_ref, ReadRequest(document_id=document_id))
     lines: List[str] = []
     for node in response.nodes:
         text = (node.text or "").strip()
@@ -293,17 +323,56 @@ def _docx_lines(service: KnowledgeService, caller: CallerContext, document_id: s
     return lines
 
 
+def _docx_lines(service: KnowledgeService, caller: CallerContext, document_id: str, granularity: str):
+    ref = _owned_ref(service, caller, document_id)
+    if format_family(ref.mime_type) is not FormatFamily.DOCX:
+        raise HTTPException(status_code=422, detail={"code": "unsupported_format", "message": ref.mime_type})
+    data, resolved = service.store.read_bytes(document_id)
+    path = service.store.revision_path(resolved.document_id, resolved.revision, resolved.name)
+    if not path.exists():
+        path = service._materialise(data, resolved)
+    return _docx_lines_from_path(path, resolved, document_id, granularity)
+
+
 @router.post("/docx/compare")
 def docx_compare(payload: Dict[str, Any] = Body(default={}), caller: CallerContext = Depends(caller_context)):
     params = _params(payload, "office.docx.compare")
-    service = get_service()
     base_ref = str(_require(params, "base_ref", "office.docx.compare"))
     target_ref = str(_require(params, "target_ref", "office.docx.compare"))
     granularity = str(params.get("granularity") or "paragraph")
     if granularity not in ("paragraph", "run"):
         raise HTTPException(status_code=422, detail={"code": "invalid_request", "message": "granularity"})
-    base = _docx_lines(service, caller, base_ref, granularity)
-    target = _docx_lines(service, caller, target_ref, granularity)
+    base_b64 = params.get("base_content_base64")
+    target_b64 = params.get("target_content_base64")
+    tmp_files: List[Path] = []
+    try:
+        from app.knowledge.contracts import DocumentRef
+
+        service = None if (base_b64 and target_b64) else get_service()
+        if base_b64:
+            base_tmp = _decode_inline_b64(base_b64, "office.docx.compare", "base_content_base64", ".docx")
+            tmp_files.append(base_tmp)
+            base_id = "ws-" + hashlib.sha256(base_ref.encode("utf-8")).hexdigest()[:16]
+            fake_base = DocumentRef(document_id=base_id, revision=1, name=Path(base_ref).name or "base.docx", mime_type=docx_engine.DOCX_MIME)
+            base = _docx_lines_from_path(base_tmp, fake_base, base_id, granularity)
+        else:
+            assert service is not None
+            base = _docx_lines(service, caller, base_ref, granularity)
+        if target_b64:
+            target_tmp = _decode_inline_b64(target_b64, "office.docx.compare", "target_content_base64", ".docx")
+            tmp_files.append(target_tmp)
+            target_id = "ws-" + hashlib.sha256(target_ref.encode("utf-8")).hexdigest()[:16]
+            fake_target = DocumentRef(document_id=target_id, revision=1, name=Path(target_ref).name or "target.docx", mime_type=docx_engine.DOCX_MIME)
+            target = _docx_lines_from_path(target_tmp, fake_target, target_id, granularity)
+        else:
+            assert service is not None
+            target = _docx_lines(service, caller, target_ref, granularity)
+    finally:
+        for fp in tmp_files:
+            try:
+                fp.unlink(missing_ok=True)
+            except OSError:
+                pass
     base_set, target_set = set(base), set(target)
     added = [line for line in target if line not in base_set]
     removed = [line for line in base if line not in target_set]
@@ -373,13 +442,21 @@ def pptx_generate(payload: Dict[str, Any] = Body(default={}), caller: CallerCont
     except KnowledgeError as exc:
         raise _fail(exc) from None
     data, ref = service.store.read_bytes(created.document.document_id)
-    return _envelope("office.pptx.generate", {
+    output_path = str(params.get("output_path") or "").strip() or None
+    out_data: Dict[str, Any] = {
         "document_id": ref.document_id,
         "name": ref.name,
         "revision": ref.revision,
         "slide_count": len(slides),
         "title": title,
+        "bytes": len(data),
         "checksum": ref.content_hash or ("sha256:" + hashlib.sha256(data).hexdigest()),
         "created": created.created,
         "warnings": list(created.warnings),
-    })
+    }
+    if output_path:
+        out_data["output_path"] = output_path
+    if output_path or bool(params.get("include_content_base64", True)):
+        out_data["content_base64"] = base64.b64encode(data).decode("ascii")
+        out_data["mime_type"] = pptx_engine.PPTX_MIME
+    return _envelope("office.pptx.generate", out_data)

@@ -180,10 +180,56 @@ def _save_overrides(overrides: Dict[str, bool]) -> None:
     tmp.replace(path)
 
 
+def _office_manifest_tools() -> List[Dict[str, Any]]:
+    """Single-source-of-truth projection of r3_office.PROVIDED into the unified AGTools manifest."""
+    from app.api.v1.r3_office import PROVIDED as R3_OFFICE_PROVIDED
+
+    entries: List[Dict[str, Any]] = []
+    for cap_name, meta in R3_OFFICE_PROVIDED.items():
+        if str(meta.get("status") or "").strip().lower() != "provided":
+            continue
+        side_effect = str(meta.get("side_effect") or "read")
+        entries.append(
+            {
+                "name": cap_name,
+                "capability": cap_name,
+                "category": "office",
+                "kind": "http",
+                "version": str(meta.get("version") or MANIFEST_VERSION),
+                "default_enabled": True,
+                "is_read_only": side_effect in ("none", "read"),
+                "permission": str(meta.get("permission") or ("read" if side_effect in ("none", "read") else "write")),
+                "side_effect": side_effect,
+                "approval_required": bool(meta.get("approval_required", False)),
+                "description": str(meta.get("description") or ""),
+                "parameters": dict(meta.get("input_schema") or {"type": "object", "properties": {}}),
+                "input_schema": dict(meta.get("input_schema") or {"type": "object", "properties": {}}),
+                "output_schema": dict(meta.get("output_schema") or {"type": "object"}),
+                "error_contract": dict(meta.get("error_contract") or {}),
+                "endpoint": {
+                    "method": str(meta.get("method") or "POST").upper(),
+                    "path": str(meta.get("endpoint") or ""),
+                    "timeout_seconds": float(meta.get("timeout_seconds") or 30.0),
+                },
+            }
+        )
+    return entries
+
+
+def _all_declared_tools() -> List[Dict[str, Any]]:
+    seen = {t["name"] for t in DEFAULT_TOOLS}
+    merged = list(DEFAULT_TOOLS)
+    for item in _office_manifest_tools():
+        if item["name"] not in seen:
+            merged.append(item)
+            seen.add(item["name"])
+    return merged
+
+
 def _catalog() -> List[Dict[str, Any]]:
     overrides = _load_overrides()
     items = []
-    for item in DEFAULT_TOOLS:
+    for item in _all_declared_tools():
         enabled = overrides.get(item["name"], bool(item.get("default_enabled", True)))
         items.append({**item, "enabled": enabled})
     return items
@@ -219,7 +265,7 @@ def get_admin_tool_manifest():
 
 @router.put("/settings/tools/manifest/{tool_name}", dependencies=[Depends(require_embedding_admin)])
 def toggle_tool_manifest(tool_name: str, body: ToolToggleBody):
-    known = {t["name"] for t in DEFAULT_TOOLS}
+    known = {t["name"] for t in _all_declared_tools()}
     if tool_name not in known:
         raise HTTPException(404, f"Unknown tool: {tool_name}")
     overrides = _load_overrides()
