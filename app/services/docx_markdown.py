@@ -83,6 +83,9 @@ class ExtractedSection:
     content: str
     figure_ids: List[str] = field(default_factory=list)
     table_count: int = 0
+    # U2.6 FC-03: (start, end, paragraph) character spans of ``content``; paragraph is the 1-based body
+    # paragraph index, or None for a table or text-box block (no paragraph locator is invented for them).
+    paragraph_spans: List[Tuple[int, int, Optional[int]]] = field(default_factory=list)
 
 
 @dataclass
@@ -267,6 +270,8 @@ def convert_docx(
     current_title = "Overview"
     current_level = 1
     current_content_lines: List[str] = []
+    current_line_paragraphs: List[Optional[int]] = []
+    body_paragraph_idx = 0
     current_figure_ids: List[str] = []
     table_count_in_sec = 0
     section_idx = 1
@@ -552,8 +557,18 @@ def convert_docx(
         return "\n".join(gfm_lines)
 
     def flush_section() -> None:
-        nonlocal section_idx, current_content_lines, current_figure_ids, table_count_in_sec
-        content_str = "\n\n".join(line for line in current_content_lines if line.strip()).strip()
+        nonlocal section_idx, current_content_lines, current_line_paragraphs, current_figure_ids, table_count_in_sec
+        kept = [(line, para) for line, para in zip(current_content_lines, current_line_paragraphs) if line.strip()]
+        joined = "\n\n".join(line for line, _ in kept)
+        content_str = joined.strip()
+        lead = len(joined) - len(joined.lstrip())
+        spans: List[Tuple[int, int, Optional[int]]] = []
+        pos = 0
+        for line, para in kept:
+            start, end = max(pos - lead, 0), min(pos + len(line) - lead, len(content_str))
+            if end > start:
+                spans.append((start, end, para))
+            pos += len(line) + 2
         if not has_encountered_first_heading and not content_str and not current_figure_ids:
             return
         while parent_stack and parent_stack[-1][0] >= current_level:
@@ -569,17 +584,20 @@ def convert_docx(
                 content=content_str,
                 figure_ids=list(current_figure_ids),
                 table_count=table_count_in_sec,
+                paragraph_spans=spans,
             )
         )
         parent_stack.append((current_level, sec_id))
         section_idx += 1
         current_content_lines = []
+        current_line_paragraphs = []
         current_figure_ids = []
         table_count_in_sec = 0
 
     # 2. Traverse body elements in exact document order
     for child in doc.element.body:
         if isinstance(child, CT_P):
+            body_paragraph_idx += 1
             h_lvl = _detect_heading_level(child, style_map)
             p_text, tb_lines = render_paragraph(child, context="paragraph", for_html=False)
             if h_lvl is not None:
@@ -591,21 +609,25 @@ def convert_docx(
                 md_lines.append(f"\n{'#' * min(h_lvl + 1, 6)} {clean_title}\n")
                 for tb in tb_lines:
                     current_content_lines.append(tb)
+                    current_line_paragraphs.append(None)  # text box: no body paragraph locator
                     md_lines.append(f"> {tb}\n")
             else:
                 prefix = _detect_list_prefix(child, num_formats, list_counters)
                 if p_text:
                     line = f"{prefix}{p_text}"
                     current_content_lines.append(line)
+                    current_line_paragraphs.append(body_paragraph_idx)
                     md_lines.append(line + ("\n" if prefix else "\n\n"))
                 for tb in tb_lines:
                     current_content_lines.append(tb)
+                    current_line_paragraphs.append(None)  # text box: no body paragraph locator
                     md_lines.append(f"> {tb}\n\n")
         elif isinstance(child, CT_Tbl):
             table_count_in_sec += 1
             tbl_md = render_table(child)
             if tbl_md:
                 current_content_lines.append(tbl_md)
+                current_line_paragraphs.append(None)  # table: no body paragraph locator
                 md_lines.append("\n" + tbl_md + "\n\n")
 
     flush_section()

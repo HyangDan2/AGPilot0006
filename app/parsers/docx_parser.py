@@ -41,6 +41,9 @@ class DOCXParser(BaseParser):
         chunk_counter = 1
 
         for sec in conv.sections:
+            # U2.6 FC-03: the section's body paragraph range; tables / text boxes carry none
+            section_source = ChunkingEngine._paragraph_source(
+                SourceLocation(type="docx", page=None), [(0, len(sec.content))], sec.paragraph_spans)
             node = SectionNode(
                 section_id=sec.section_id,
                 parent_id=sec.parent_id,
@@ -49,7 +52,7 @@ class DOCXParser(BaseParser):
                 content=sec.content,
                 figure_ids=list(sec.figure_ids),
                 table_count=sec.table_count,
-                source=SourceLocation(type="docx", page=None),
+                source=section_source,
             )
             sections.append(node)
             sec_chunks = chunking_engine.chunk_section(
@@ -57,9 +60,10 @@ class DOCXParser(BaseParser):
                 section_id=sec.section_id,
                 title=sec.title,
                 content=sec.content,
-                source=node.source,
+                source=SourceLocation(type="docx", page=None),
                 figure_ids=list(sec.figure_ids),
                 start_chunk_idx=chunk_counter,
+                paragraph_spans=sec.paragraph_spans,
             )
             all_chunks.extend(sec_chunks)
             chunk_counter += len(sec_chunks)

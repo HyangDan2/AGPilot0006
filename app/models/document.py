@@ -14,6 +14,13 @@ class SourceLocation(BaseModel):
     # WO-B01-S02 FIX-03/04: text attachments (1-based physical line range). CSV uses logical rows above.
     line_start: Optional[int] = None
     line_end: Optional[int] = None
+    # WO-B01-S02-U2.6 FC-03: DOCX body paragraph range (1-based ordinal of body-level ``w:p`` in document
+    # order, as python-docx ``Document.paragraphs``; headings and empty paragraphs count, table-cell and
+    # text-box paragraphs do not). ``paragraph_partial`` is true when the item also holds table or text-box
+    # content (or text that could not be located), which the range does not describe.
+    paragraph_start: Optional[int] = None
+    paragraph_end: Optional[int] = None
+    paragraph_partial: Optional[bool] = None
 
 class FigureInfo(BaseModel):
     figure_id: str

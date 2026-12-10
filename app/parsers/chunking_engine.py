@@ -1,5 +1,5 @@
 import re
-from typing import List, Dict, Any, Optional
+from typing import List, Dict, Any, Optional, Tuple
 from app.config import settings
 from app.models.document import ChunkItem, SourceLocation, SectionNode
 
@@ -41,13 +41,20 @@ class ChunkingEngine:
         content: str,
         source: SourceLocation,
         figure_ids: List[str],
-        start_chunk_idx: int = 1
+        start_chunk_idx: int = 1,
+        paragraph_spans: Optional[List[Tuple[int, int, Optional[int]]]] = None,
     ) -> List[ChunkItem]:
         """
         Splits section content into token-bounded chunks while preserving context,
         paragraph integrity, and table boundaries.
+
+        U2.6 FC-03: with ``paragraph_spans`` ((start, end, paragraph) spans of ``content``) each chunk's
+        source carries the body paragraph range of the text it holds. Chunk contents are unchanged.
         """
         clean_text = content.strip()
+        if paragraph_spans is not None:
+            lead = len(content) - len(content.lstrip())
+            paragraph_spans = [(s - lead, e - lead, p) for s, e, p in paragraph_spans]
         if not clean_text:
             # If section only has a title and figures
             text = title if title else "Empty Section"
@@ -69,18 +76,26 @@ class ChunkingEngine:
                 parent_section_id=section_id,
                 content=clean_text,
                 figure_ids=figure_ids,
-                source=source,
+                source=self._paragraph_source(source, [(0, len(clean_text))], paragraph_spans),
                 token_count=total_tokens
             )]
 
         # Split into blocks (paragraphs or table blocks)
         blocks = self._split_into_blocks(clean_text)
+        block_spans = self._locate_blocks(clean_text, blocks)
         chunks: List[ChunkItem] = []
         current_chunk_blocks: List[str] = []
+        current_chunk_spans: List[Optional[Tuple[int, int]]] = []
         current_tokens = 0
         chunk_idx = start_chunk_idx
 
-        for block in blocks:
+        def emit() -> None:
+            chunks.append(self._create_chunk(
+                chunk_idx, document_id, section_id, current_chunk_blocks, figure_ids,
+                self._paragraph_source(source, current_chunk_spans, paragraph_spans)
+            ))
+
+        for block, block_span in zip(blocks, block_spans):
             block_tokens = estimate_token_count(block)
             
             # If a single block is giant (larger than max_tokens), split by sentences
@@ -89,37 +104,74 @@ class ChunkingEngine:
                 for sb in sub_blocks:
                     sb_tokens = estimate_token_count(sb)
                     if current_tokens + sb_tokens > self.max_tokens and current_chunk_blocks:
-                        chunks.append(self._create_chunk(
-                            chunk_idx, document_id, section_id, current_chunk_blocks, figure_ids, source
-                        ))
+                        emit()
                         chunk_idx += 1
                         current_chunk_blocks = []
+                        current_chunk_spans = []
                         current_tokens = 0
                     current_chunk_blocks.append(sb)
+                    current_chunk_spans.append(block_span)  # a sentence of this block: same location
                     current_tokens += sb_tokens
                 continue
 
             if current_tokens + block_tokens > self.target_tokens and current_chunk_blocks:
                 # Flush current chunk
-                chunks.append(self._create_chunk(
-                    chunk_idx, document_id, section_id, current_chunk_blocks, figure_ids, source
-                ))
+                emit()
                 chunk_idx += 1
                 
                 # Apply overlap from tail of current chunk if possible
                 overlap_text = self._get_overlap_text(current_chunk_blocks, self.overlap_tokens)
+                overlap_span = current_chunk_spans[-1] if current_chunk_spans else None  # tail of that block
                 current_chunk_blocks = [overlap_text] if overlap_text else []
+                current_chunk_spans = [overlap_span] if overlap_text else []
                 current_tokens = estimate_token_count(overlap_text) if overlap_text else 0
 
             current_chunk_blocks.append(block)
+            current_chunk_spans.append(block_span)
             current_tokens += block_tokens
 
         if current_chunk_blocks:
-            chunks.append(self._create_chunk(
-                chunk_idx, document_id, section_id, current_chunk_blocks, figure_ids, source
-            ))
+            emit()
 
         return chunks
+
+    @staticmethod
+    def _locate_blocks(text: str, blocks: List[str]) -> List[Optional[Tuple[int, int]]]:
+        """Character span of each block in ``text`` (in order); None if a block is not a verbatim substring."""
+        spans: List[Optional[Tuple[int, int]]] = []
+        cursor = 0
+        for block in blocks:
+            at = text.find(block, cursor)
+            if at < 0:
+                spans.append(None)
+                continue
+            spans.append((at, at + len(block)))
+            cursor = at + len(block)
+        return spans
+
+    @staticmethod
+    def _paragraph_source(
+        source: SourceLocation,
+        chunk_spans: List[Optional[Tuple[int, int]]],
+        paragraph_spans: Optional[List[Tuple[int, int, Optional[int]]]],
+    ) -> SourceLocation:
+        """``source`` plus the body paragraph range of the located text; never a guessed paragraph."""
+        if paragraph_spans is None:
+            return source
+        paragraphs: List[int] = []
+        partial = False
+        for span in chunk_spans:
+            if span is None:
+                partial = True
+                continue
+            hits = [p for s, e, p in paragraph_spans if s < span[1] and span[0] < e]
+            if not hits or any(p is None for p in hits):
+                partial = True
+            paragraphs.extend(p for p in hits if p is not None)
+        if not paragraphs:   # tables / text boxes only: no paragraph locator, not even an inherited one
+            return source.model_copy(update={"paragraph_start": None, "paragraph_end": None, "paragraph_partial": None})
+        return source.model_copy(update={"paragraph_start": min(paragraphs), "paragraph_end": max(paragraphs),
+                                         "paragraph_partial": partial})
 
     def _split_into_blocks(self, text: str) -> List[str]:
         """Separates text into paragraphs, keeping markdown tables intact."""
