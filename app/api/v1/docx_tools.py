@@ -211,7 +211,7 @@ async def convert_stored_docx_to_md(
 ):
     """Convert an already-uploaded DOCX document (by doc_id) into clean Markdown."""
     validate_safe_id(body.doc_id, "doc_id")
-    doc = DocumentRepository.get_document(body.doc_id)
+    doc = DocumentRepository.get_live_document(body.doc_id)
     if not doc:
         raise HTTPException(status_code=404, detail="Document not found")
     verify_document_access(doc, caller)

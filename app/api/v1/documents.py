@@ -4,7 +4,7 @@ import json
 from pathlib import Path
 from typing import List, Optional, Dict, Any
 from fastapi import APIRouter, UploadFile, File, HTTPException, BackgroundTasks, status, Query, Depends
-from fastapi.responses import FileResponse, Response
+from fastapi.responses import FileResponse, JSONResponse, Response
 from pydantic import BaseModel, Field
 
 from app.core.auth import get_current_caller, verify_document_access, CallerContext
@@ -37,7 +37,7 @@ class SearchRequest(BaseModel):
 def _get_authorized_doc(document_id: str, caller: CallerContext) -> Dict[str, Any]:
     """Helper to validate ID, fetch document, and check access rights."""
     validate_safe_id(document_id, "document_id")
-    doc = DocumentRepository.get_document(document_id)
+    doc = DocumentRepository.get_live_document(document_id)  # a tombstone reads as not found
     if not doc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Document not found")
     verify_document_access(doc, caller)
@@ -84,6 +84,42 @@ async def upload_document(
         status=initial_status,
         message=msg
     )
+
+@router.delete("/{id}")
+async def delete_document(
+    id: str,
+    caller: CallerContext = Depends(get_current_caller)
+):
+    """Physically delete one document and everything it owns (WO-B01-S02 FIX-01/02).
+
+    200 only when every owned row and the document directory are verified gone; 202 while a
+    parse job is still active (its worker purges when it ends; repeat the call); 500 with
+    ``retryable`` when storage refused (the tombstone stays and a repeated call retries).
+    A repeated call on a deleted document verifies again and returns 200.
+    """
+    from starlette.concurrency import run_in_threadpool
+
+    validate_safe_id(id, "document_id")
+    doc = DocumentRepository.get_document(id)  # tombstones included: a retry must be authorised
+    if not doc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Document not found")
+    verify_document_access(doc, caller)
+    # Deleting is stricter than reading: the exact owner (or admin) only, whatever the
+    # document's sharing scope; anyone else learns nothing about the document.
+    if caller.access_scope != "admin" and (doc.get("owner_id") or "default_user") != caller.owner_id:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Document not found")
+    state, verification, reason = await run_in_threadpool(DocumentService.delete_document, id)
+    if state == "deleted":
+        return {"document_id": id, "status": "deleted", "verification": verification}
+    if state == "pending":
+        return JSONResponse(status_code=status.HTTP_202_ACCEPTED, content={
+            "document_id": id, "status": "delete_pending", "retryable": True,
+            "reason": reason, "verification": verification,
+        })
+    return JSONResponse(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, content={
+        "document_id": id, "status": "delete_failed", "retryable": True,
+        "reason": reason, "verification": verification,
+    })
 
 @router.get("/{id}", response_model=DocumentStatusResponse)
 async def get_document(

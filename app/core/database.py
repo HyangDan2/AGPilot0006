@@ -137,6 +137,25 @@ def init_db() -> None:
 
         conn.commit()
 
+TOMBSTONE_STATUSES = ("deleting", "deleted")
+
+# Tables whose rows belong to exactly one legacy document (keyed by ``document_id``).
+_OWNED_TABLES = (
+    "jobs",
+    "document_chunks_fts",
+    "document_chunks_fts_trigram",
+    "document_chunk_vectors",
+    "semantic_documents",
+    "semantic_vectors",
+)
+
+
+def _owned_tables(conn: sqlite3.Connection) -> List[str]:
+    """The owned tables that exist in this database (FTS5 or the semantic index may be absent)."""
+    present = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type IN ('table')")}
+    return [table for table in _OWNED_TABLES if table in present]
+
+
 class DocumentRepository:
     @staticmethod
     def update_parser_version(document_id: str, parser_version: str, cache_key: str) -> None:
@@ -208,7 +227,9 @@ class DocumentRepository:
         section_count: int = 0,
         figure_count: int = 0,
         error_message: Optional[str] = None
-    ) -> None:
+    ) -> bool:
+        """Update a live document. A tombstoned document (``deleting``/``deleted``) is never
+        overwritten (WO-B01-S02 FIX-02); ``False`` tells the caller the document was deleted."""
         now = datetime.now(timezone.utc).isoformat()
         with get_db_connection() as conn:
             cursor = conn.cursor()
@@ -216,9 +237,76 @@ class DocumentRepository:
                 UPDATE documents
                 SET status = ?, page_count = ?, section_count = ?, figure_count = ?,
                     error_message = ?, updated_at = ?
-                WHERE document_id = ?
+                WHERE document_id = ? AND status NOT IN ('deleting', 'deleted')
             """, (status, page_count, section_count, figure_count, error_message, now, document_id))
             conn.commit()
+            return cursor.rowcount > 0
+
+    @staticmethod
+    def get_live_document(document_id: str) -> Optional[Dict[str, Any]]:
+        """The document unless it is tombstoned: every read path uses this."""
+        doc = DocumentRepository.get_document(document_id)
+        if doc is None or doc.get("status") in TOMBSTONE_STATUSES:
+            return None
+        return doc
+
+    @staticmethod
+    def is_tombstoned(document_id: str) -> bool:
+        doc = DocumentRepository.get_document(document_id)
+        return doc is not None and doc.get("status") in TOMBSTONE_STATUSES
+
+    @staticmethod
+    def mark_deleting(document_id: str) -> None:
+        """Tombstone first: from here on every reader and writer treats the document as gone."""
+        now = datetime.now(timezone.utc).isoformat()
+        with get_db_connection() as conn:
+            # A finished tombstone goes back to ``deleting`` while a repeated delete re-verifies it.
+            conn.execute("UPDATE documents SET status = 'deleting', updated_at = ? WHERE document_id = ?",
+                         (now, document_id))
+            conn.commit()
+
+    @staticmethod
+    def active_job_count(document_id: str) -> int:
+        with get_db_connection() as conn:
+            row = conn.execute(
+                "SELECT COUNT(*) FROM jobs WHERE document_id = ? AND status IN ('queued', 'processing')",
+                (document_id,),
+            ).fetchone()
+            return int(row[0])
+
+    @staticmethod
+    def purge_rows(document_id: str) -> None:
+        """Delete every DB row this document owns except its tombstone (and active job rows)."""
+        with get_db_connection() as conn:
+            for table in _owned_tables(conn):
+                if table == "jobs":
+                    conn.execute(
+                        "DELETE FROM jobs WHERE document_id = ? AND status NOT IN ('queued', 'processing')",
+                        (document_id,),
+                    )
+                else:
+                    conn.execute(f"DELETE FROM {table} WHERE document_id = ?", (document_id,))
+            conn.commit()
+
+    @staticmethod
+    def finalize_deleted(document_id: str) -> None:
+        """Keep only the authorization data of the tombstone; clear every content field."""
+        now = datetime.now(timezone.utc).isoformat()
+        with get_db_connection() as conn:
+            conn.execute("""
+                UPDATE documents SET status = 'deleted', filename = '', file_hash = '', cache_key = NULL,
+                    error_message = NULL, page_count = 0, section_count = 0, figure_count = 0, updated_at = ?
+                WHERE document_id = ?
+            """, (now, document_id))
+            conn.commit()
+
+    @staticmethod
+    def owned_row_counts(document_id: str) -> Dict[str, int]:
+        with get_db_connection() as conn:
+            return {
+                table: int(conn.execute(f"SELECT COUNT(*) FROM {table} WHERE document_id = ?", (document_id,)).fetchone()[0])
+                for table in _owned_tables(conn)
+            }
 
     @staticmethod
     def list_documents(tenant_id: str, owner_id: Optional[str] = None, limit: int = 50, offset: int = 0) -> List[Dict[str, Any]]:
@@ -227,13 +315,13 @@ class DocumentRepository:
             if owner_id:
                 cursor.execute("""
                     SELECT * FROM documents 
-                    WHERE tenant_id = ? AND owner_id = ? 
+                    WHERE tenant_id = ? AND owner_id = ? AND status NOT IN ('deleting', 'deleted')
                     ORDER BY created_at DESC LIMIT ? OFFSET ?
                 """, (tenant_id, owner_id, limit, offset))
             else:
                 cursor.execute("""
                     SELECT * FROM documents 
-                    WHERE tenant_id = ? 
+                    WHERE tenant_id = ? AND status NOT IN ('deleting', 'deleted')
                     ORDER BY created_at DESC LIMIT ? OFFSET ?
                 """, (tenant_id, limit, offset))
             return [dict(row) for row in cursor.fetchall()]
@@ -248,6 +336,12 @@ class JobRepository:
                 INSERT INTO jobs (job_id, document_id, status, created_at)
                 VALUES (?, ?, 'queued', ?)
             """, (job_id, document_id, now))
+            conn.commit()
+
+    @staticmethod
+    def delete_job(job_id: str) -> None:
+        with get_db_connection() as conn:
+            conn.execute("DELETE FROM jobs WHERE job_id = ?", (job_id,))
             conn.commit()
 
     @staticmethod

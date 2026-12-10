@@ -197,6 +197,28 @@ class DocumentStore:
             self.cleanup()
             return False
 
+    def purge(self) -> None:
+        """Remove the document directory and raise if anything is left (WO-B01-S02 FIX-01).
+
+        Unlike :meth:`cleanup` this never ignores errors: a read-only file is made writable and
+        retried once, and any remaining failure propagates so the caller can keep the tombstone.
+        """
+        import stat
+
+        import sys
+
+        def _retry_writable(func, path, _exc):
+            os.chmod(path, stat.S_IWRITE | stat.S_IREAD)
+            func(path)
+
+        if self.doc_dir.exists():
+            if sys.version_info >= (3, 12):
+                shutil.rmtree(self.doc_dir, onexc=_retry_writable)
+            else:  # pragma: no cover - older runtimes
+                shutil.rmtree(self.doc_dir, onerror=_retry_writable)
+        if self.doc_dir.exists():
+            raise OSError(f"document directory still present: {self.document_id}")
+
     def cleanup(self) -> None:
         """Safely remove the document directory."""
         if self.doc_dir.exists():

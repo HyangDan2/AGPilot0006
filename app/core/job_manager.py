@@ -44,6 +44,11 @@ class JobManager:
         """
         job_id = f"job_{uuid.uuid4().hex[:12]}"
         JobRepository.create_job(job_id, document_id)
+        # WO-B01-S02 FIX-02: a delete that tombstoned the document before this job row existed
+        # did not see the job as active, so this job must not run (and leaves no row behind).
+        if DocumentRepository.is_tombstoned(document_id):
+            JobRepository.delete_job(job_id)
+            return
 
         sem = cls.get_semaphore()
         with sem:

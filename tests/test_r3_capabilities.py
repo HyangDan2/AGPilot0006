@@ -125,9 +125,10 @@ def test_filters_use_wp07_dimensions():
         "web.search", "web.fetch", "knowledge.vision_analyze", "knowledge.vision_analyze_page",  # WO-UAT-01 WP-06
     }
     destructive = caps.find_capabilities(side_effect="destructive")
-    assert {c["name"] for c in destructive} == {"knowledge.delete"}
+    # WO-B01-S02 FIX-01: document.delete (physical delete of a legacy document) joins knowledge.delete.
+    assert {c["name"] for c in destructive} == {"knowledge.delete", "document.delete"}
     gated = caps.find_capabilities(approval_required=True)
-    assert {c["name"] for c in gated} == {"docx.from_markdown", "knowledge.delete"}
+    assert {c["name"] for c in gated} == {"docx.from_markdown", "knowledge.delete", "document.delete"}
 
 
 def test_side_effect_and_approval_invariants():

@@ -52,6 +52,10 @@ class DocumentService:
             
             # Deep clone assets & re-map document IDs
             clone_success = target_store.clone_from(source_store)
+            # FIX-02: a source deleted while it was being copied may have lost files mid-copy.
+            if clone_success and DocumentRepository.get_live_document(cached["document_id"]) is None:
+                target_store.cleanup()
+                clone_success = False
             if clone_success:
                 DocumentRepository.create_document(
                     document_id=doc_id,
@@ -103,9 +107,9 @@ class DocumentService:
     @staticmethod
     def process_document(document_id: str) -> None:
         """Synchronous parsing worker execution (run inside JobManager threadpool)."""
-        doc_record = DocumentRepository.get_document(document_id)
+        doc_record = DocumentRepository.get_live_document(document_id)
         if not doc_record:
-            return
+            return  # missing or deleted before the worker started (FIX-02)
 
         store = DocumentStore(document_id)
         original_file = store.get_original_path()
@@ -116,7 +120,8 @@ class DocumentService:
             return
 
         try:
-            DocumentRepository.update_status(document_id, status="processing")
+            if not DocumentRepository.update_status(document_id, status="processing"):
+                return  # deleted between the start check and this write (FIX-02)
             
             parser = ParserDispatcher.get_parser(doc_record["doc_type"])
             result = parser.parse(document_id, original_file, store)
@@ -147,21 +152,74 @@ class DocumentService:
                 chunks=[c.model_dump() for c in result.chunks]
             )
 
-            # Update DB status
-            DocumentRepository.update_status(
+            # Update DB status; a refused update means the document was deleted while parsing,
+            # so whatever this worker wrote is removed again (FIX-02).
+            if not DocumentRepository.update_status(
                 document_id=document_id,
                 status="completed",
                 page_count=result.page_count,
                 section_count=len(result.sections),
                 figure_count=len(result.figures)
-            )
+            ):
+                DocumentService.purge_outputs(document_id)
 
         except Exception as e:
             err_msg = f"{type(e).__name__}: {str(e)}"
             logger.error(f"Error parsing document {document_id}: {err_msg}", exc_info=True)
-            DocumentRepository.update_status(
+            if not DocumentRepository.update_status(
                 document_id=document_id,
                 status="failed",
                 error_message=err_msg
-            )
+            ):
+                DocumentService.purge_outputs(document_id)
             raise
+
+    # ------------------------------------------------------------------ delete (WO-B01-S02)
+    @staticmethod
+    def purge_outputs(document_id: str) -> None:
+        """Best-effort removal by a worker that lost the race with a delete; the delete verifies."""
+        try:
+            DocumentRepository.purge_rows(document_id)
+            DocumentStore(document_id).purge()
+        except Exception:  # noqa: BLE001 - the next DELETE reports and retries what is left
+            logger.warning("purge after a concurrent delete left data for %s", document_id)
+
+    @staticmethod
+    def verify_deleted(document_id: str) -> Dict[str, Any]:
+        counts = DocumentRepository.owned_row_counts(document_id)
+        doc = DocumentRepository.get_document(document_id)
+        checks: Dict[str, Any] = {
+            "directory_removed": not DocumentStore(document_id).doc_dir.exists(),
+            "active_jobs": DocumentRepository.active_job_count(document_id),
+            "rows": counts,
+            "tombstone": bool(doc and doc.get("status") in ("deleting", "deleted")),
+        }
+        checks["complete"] = (
+            checks["directory_removed"] and checks["active_jobs"] == 0
+            and all(value == 0 for value in counts.values()) and checks["tombstone"]
+        )
+        return checks
+
+    @staticmethod
+    def delete_document(document_id: str) -> Tuple[str, Dict[str, Any], Optional[str]]:
+        """Physically delete one legacy document. Returns ``(state, verification, reason)``.
+
+        ``state`` is ``deleted`` (every owned row and the directory verified gone), ``pending``
+        (a parse job is still active; its worker purges when it ends) or ``failed`` (the tombstone
+        stays ``deleting`` and a repeated call retries).
+        """
+        DocumentRepository.mark_deleting(document_id)
+        if DocumentRepository.active_job_count(document_id):
+            return "pending", DocumentService.verify_deleted(document_id), "parse_in_progress"
+        reason: Optional[str] = None
+        try:
+            DocumentRepository.purge_rows(document_id)
+            DocumentStore(document_id).purge()
+        except Exception as exc:  # noqa: BLE001 - reported, never swallowed
+            logger.error("Physical delete of %s failed: %s", document_id, type(exc).__name__)
+            reason = "storage_error"
+        verification = DocumentService.verify_deleted(document_id)
+        if reason is None and verification["complete"]:
+            DocumentRepository.finalize_deleted(document_id)
+            return "deleted", verification, None
+        return "failed", verification, reason or "verification_failed"

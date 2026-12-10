@@ -440,6 +440,36 @@ _CATALOG: Tuple[Dict[str, Any], ...] = (
         path_params={"doc_id": "id"},
     ),
     _spec(
+        name="document.delete",
+        namespace="agtools",
+        capability="document.delete",
+        permission="write",
+        side_effect="destructive",
+        timeout_seconds=30,
+        error_contract=_HTTP_ERROR,
+        approval_required=True,
+        description=(
+            "Physically delete an uploaded document: original, parse results, assets and every index row. "
+            "200 only after each item is verified gone; 202 while a parse job is still active; 500 (retryable) "
+            "when storage refuses. Session attachments are deleted through AGCore, never by an agent."
+        ),
+        input_schema={"type": "object", "properties": dict(_DOC_ID_IN), "required": ["doc_id"]},
+        output_schema={
+            "type": "object",
+            "properties": {
+                "document_id": {"type": "string"},
+                "status": {"type": "string", "enum": ["deleted", "delete_pending", "delete_failed"]},
+                "verification": {"type": "object"},
+            },
+            "required": ["document_id", "status"],
+        },
+        method="DELETE",
+        path="/api/v1/documents/{id}",
+        request_body="none",
+        response_body="json",
+        path_params={"doc_id": "id"},
+    ),
+    _spec(
         name="document.status",
         namespace="agtools",
         capability="document.job.status",
