@@ -3,7 +3,7 @@ from app.parsers.base import BaseParser
 from app.parsers.pdf_parser import PDFParser
 from app.parsers.docx_parser import DOCXParser
 from app.parsers.pptx_parser import PPTXParser
-from app.parsers.sheet_image_parsers import ImageParser, XLSXParser
+from app.parsers.sheet_image_parsers import ImageParser, TextParser, XLSXParser
 
 class ParserDispatcher:
     _parsers: Dict[str, BaseParser] = {
@@ -14,6 +14,9 @@ class ParserDispatcher:
         "png": ImageParser("png", "image/png"),
         "jpeg": ImageParser("jpeg", "image/jpeg"),
         "webp": ImageParser("webp", "image/webp"),
+        # WO-B01-S02 FIX-03 (T1): text family via the existing text_engine
+        "text": TextParser("text"),
+        "csv": TextParser("csv"),
     }
 
     @classmethod

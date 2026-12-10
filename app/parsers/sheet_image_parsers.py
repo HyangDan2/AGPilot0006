@@ -12,7 +12,7 @@ spreadsheet or image session attachment becomes readable and searchable in its c
 
 from __future__ import annotations
 
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import List
 
 from app.models.document import ChunkItem, FigureInfo, SectionNode, SourceLocation
@@ -125,3 +125,103 @@ class ImageParser(BaseParser):
             metadata={"vision": {"available": result.available, "engine": result.engine, "model": result.model,
                                  "error": None if result.text else (result.error or "vision_unavailable")}},
         )
+
+
+class TextParser(BaseParser):
+    """WO-B01-S02 FIX-03 (T1): text-family attachments through the existing dk/v1 ``text_engine``.
+
+    The engine decodes (strict FIX-03 order, ``decode_attachment_text``) and gives the structure:
+    logical CSV rows (``csv.reader``, quoted newlines respected) and Markdown headings. This class
+    only lays that structure out as the legacy ParseResult. Locators are the engine's: logical rows
+    for CSV (header = row 1), physical line ranges for every other text file.
+    """
+
+    def __init__(self, doc_type: str) -> None:
+        self.doc_type = doc_type
+
+    def parse(self, document_id: str, file_path: Path, store: DocumentStore) -> ParseResult:
+        from app.knowledge.contracts import DocumentRef, ReadMode, ReadRequest
+        from app.knowledge.engines import text_engine
+
+        text, encoding = text_engine.decode_attachment_text(file_path.read_bytes())
+        name = file_path.name
+        utf8 = text.encode("utf-8")
+        if self.doc_type == "csv":
+            ref = DocumentRef(document_id=document_id, name=name, mime_type="text/csv")
+            response = text_engine.read_text(utf8, ref, ReadRequest(document_id=document_id, max_rows=MAX_ROWS_PER_SHEET))
+            rows = response.nodes[0].table.rows if response.nodes and response.nodes[0].table else []
+            sections, chunks = self._csv(document_id, name, rows)
+            truncated = len(rows) >= MAX_ROWS_PER_SHEET
+        else:
+            headings = []
+            if PurePosixPath(name).suffix.lower() in (".md", ".markdown"):
+                ref = DocumentRef(document_id=document_id, name=name, mime_type="text/markdown")
+                outline = text_engine.read_text(utf8, ref, ReadRequest(document_id=document_id, mode=ReadMode.OUTLINE))
+                headings = [(int(node.node_id[1:]), node.text or "", node.level or 1) for node in outline.nodes]
+            sections, chunks = self._lines(document_id, name, text.splitlines(), headings)
+            truncated = False
+        return ParseResult(
+            document_id=document_id, doc_type=self.doc_type, page_count=1, sections=sections, chunks=chunks,
+            markdown=text, metadata={"text": {"encoding": encoding, "engine": "text_engine", "rows_truncated": truncated}},
+        )
+
+    @staticmethod
+    def _lines(document_id, name, lines, headings):
+        starts = [(1, name, 1)] if not headings or headings[0][0] != 1 else []
+        starts += headings
+        sections, chunks = [], []
+        for index, (start, title, level) in enumerate(starts):
+            end = (starts[index + 1][0] - 1) if index + 1 < len(starts) else len(lines)
+            end = max(start, end)
+            section_id = f"sec_{index + 1:04d}"
+            body = "\n".join(lines[start - 1:end])
+            sections.append(SectionNode(section_id=section_id, title=title or name, level=level, content=body,
+                                        source=SourceLocation(type="text", line_start=start, line_end=end)))
+            window, first = [], start
+            for number in range(start, end + 1):
+                line = lines[number - 1] if number - 1 < len(lines) else ""
+                if window and sum(len(x) + 1 for x in window) + len(line) > MAX_CHUNK_CHARS:
+                    chunks.append(_text_chunk(document_id, len(chunks) + 1, section_id, window, first, number - 1))
+                    window, first = [], number
+                window.append(line)
+            if any(x.strip() for x in window):
+                chunks.append(_text_chunk(document_id, len(chunks) + 1, section_id, window, first, end))
+        return sections, chunks
+
+    @staticmethod
+    def _csv(document_id, name, rows):
+        header = rows[0] if rows else []
+        source = SourceLocation(type="csv", row_start=1, row_end=max(1, len(rows)))
+        section = SectionNode(section_id="sec_0001", title=name, level=1, content=", ".join(header),
+                              table_count=1, source=source)
+        chunks = []
+        for start in range(1, len(rows), ROWS_PER_CHUNK):
+            block = rows[start:start + ROWS_PER_CHUNK]
+            body = _csv_text([header, *block])[:MAX_CHUNK_CHARS]
+            chunks.append(ChunkItem(
+                chunk_id=f"chk_{len(chunks) + 1:04d}", document_id=document_id, parent_section_id="sec_0001",
+                content=body, source=SourceLocation(type="csv", row_start=start + 1, row_end=start + len(block)),
+                token_count=_tokens(body),
+            ))
+        if not chunks and header:
+            body = _csv_text([header])
+            chunks.append(ChunkItem(chunk_id="chk_0001", document_id=document_id, parent_section_id="sec_0001",
+                                    content=body, source=SourceLocation(type="csv", row_start=1, row_end=1),
+                                    token_count=_tokens(body)))
+        return [section], chunks
+
+
+def _csv_text(rows) -> str:
+    """Rows written back as CSV, so a cell with a comma or newline stays one cell."""
+    import csv
+    import io
+
+    buffer = io.StringIO()
+    csv.writer(buffer, lineterminator="\n").writerows(rows)
+    return buffer.getvalue().rstrip("\n")
+
+
+def _text_chunk(document_id, number, section_id, window, first, last):
+    body = "\n".join(window)
+    return ChunkItem(chunk_id=f"chk_{number:04d}", document_id=document_id, parent_section_id=section_id, content=body,
+                     source=SourceLocation(type="text", line_start=first, line_end=last), token_count=_tokens(body))

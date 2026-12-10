@@ -23,6 +23,9 @@ SUPPORTED_TYPES = {
     "png": "image/png",
     "jpeg": "image/jpeg",
     "webp": "image/webp",
+    # WO-B01-S02 FIX-03 (T1): text family, parsed by the existing text_engine
+    "text": "text/plain",
+    "csv": "text/csv",
 }
 MAX_IMAGE_BYTES = 20 * 1024 * 1024
 
@@ -48,6 +51,16 @@ def validate_file_format_and_extension(filename: str, content: bytes) -> str:
     Validates magic bytes AND checks for extension/format mismatch.
     Returns detected format ('pdf', 'docx', 'pptx').
     """
+    suffix = Path(filename).suffix.lower()
+    from app.knowledge.engines.text_engine import ATTACHMENT_TEXT_EXTENSIONS, TextRejected, decode_attachment_text
+    if suffix in ATTACHMENT_TEXT_EXTENSIONS:  # WO-B01-S02 FIX-03 (T1)
+        try:
+            decode_attachment_text(content)
+        except TextRejected as exc:
+            code = {"decode_failed": status.HTTP_422_UNPROCESSABLE_ENTITY,
+                    "empty": status.HTTP_400_BAD_REQUEST}.get(exc.reason, status.HTTP_415_UNSUPPORTED_MEDIA_TYPE)
+            raise HTTPException(status_code=code, detail=f"{exc.reason}: {exc}") from None
+        return "csv" if suffix in (".csv", ".tsv") else "text"
     doc_type = validate_file_magic_bytes(content)
     
     # Check extension mismatch if filename has an extension

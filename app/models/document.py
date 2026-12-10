@@ -2,7 +2,7 @@ from typing import Optional, List, Dict, Any, Literal
 from pydantic import BaseModel, Field
 
 class SourceLocation(BaseModel):
-    type: Literal["pdf", "docx", "pptx", "xlsx", "image", "unknown"]
+    type: Literal["pdf", "docx", "pptx", "xlsx", "image", "text", "csv", "unknown"]
     page: Optional[int] = None
     slide: Optional[int] = None
     slide_start: Optional[int] = None
@@ -11,6 +11,9 @@ class SourceLocation(BaseModel):
     sheet: Optional[str] = None
     row_start: Optional[int] = None
     row_end: Optional[int] = None
+    # WO-B01-S02 FIX-03/04: text attachments (1-based physical line range). CSV uses logical rows above.
+    line_start: Optional[int] = None
+    line_end: Optional[int] = None
 
 class FigureInfo(BaseModel):
     figure_id: str
