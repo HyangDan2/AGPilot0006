@@ -114,9 +114,17 @@ def test_declared_roles_are_sent_and_template_is_not(monkeypatch):
 
 
 def test_unknown_revision_is_not_a_persistent_semantic_index(monkeypatch):
+    # HF01 WP-04: an unknown revision makes the identity process-local (epoch in the fingerprint):
+    # the index is usable in this process but never proven, so never reused after a restart
+    # (tests/test_b01_s03_hf01_unknown_revision.py). Legacy private endpoints keep "not configured".
     _gateway(monkeypatch, {**PROFILE, "model_revision": "REVISION_UNKNOWN"}, [])
-    assert semantic_index.managed() and not semantic_index.configured()
+    assert semantic_index.managed() and semantic_index.configured()
+    assert "unverified_epoch" in semantic_index.identity_document()
     assert semantic_index.search("doc_any", "q", 5) == []
+    monkeypatch.setattr(vector_index, "GATEWAY_URL", "")
+    monkeypatch.setattr(vector_index, "EMBEDDING_URL", "http://private/v1/embeddings")
+    monkeypatch.setattr(semantic_index, "MODEL_REVISION", "")
+    assert semantic_index.managed() and not semantic_index.configured()
 
 
 def test_semantic_key_follows_full_fingerprint_and_collision_fails_closed(monkeypatch):

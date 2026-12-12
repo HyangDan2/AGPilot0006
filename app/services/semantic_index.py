@@ -19,6 +19,12 @@ from app.storage.store import DocumentStore
 
 logger = logging.getLogger(__name__)
 MODEL_REVISION = os.getenv("AGTOOLS_EMBEDDING_REVISION", "").strip()
+# WO-B01-S03-HF01 WP-04: an identity with an unknown provider revision is process-local. After a
+# restart its key changes; the previous vectors are never reused and never re-embedded
+# automatically: the index waits in ``reindex_required`` until an explicit reindex request.
+_PROCESS_EPOCH = uuid.uuid4().hex
+_REINDEX_AUTHORIZED: set = set()
+REINDEX_REASON = "revision_unknown_restart"
 BATCH_SIZE = 2
 RETRY_SECONDS = 120
 MAX_ATTEMPTS = 3
@@ -61,9 +67,11 @@ def _model_and_revision() -> tuple[str, str]:
 
 
 def configured() -> bool:
-    # C-3: an unknown model revision never proves identity, so no persistent semantic index is kept for it
+    # C-3 + HF01 WP-04: an unknown revision never proves identity; such an index is process-local
+    # (epoch in its fingerprint) and is never reused or rebuilt automatically after a restart.
+    # (legacy private endpoints keep the C-3 rule: no persistent index without a known revision)
     model, revision = _model_and_revision()
-    return managed() and bool(model) and revision != "REVISION_UNKNOWN"
+    return managed() and bool(model) and (revision != "REVISION_UNKNOWN" or vector_index.connection() == "gateway")
 
 
 def query_template() -> str | None:
@@ -102,7 +110,7 @@ def identity_document() -> dict:
         parts = urlsplit(vector_index.EMBEDDING_URL)
         route, endpoint = f"legacy_private:{parts.path}", f"{parts.scheme}://{parts.hostname}:{parts.port}"
     types = set(profile.get("input_types") or [])
-    return {
+    doc = {
         "schema": ii.FINGERPRINT_SCHEMA,
         "provider": {"provider_kind": conn_kind, "route_identity": route, "endpoint_identity": endpoint,
                      "model_id": model, "model_revision": revision, "dimension": profile.get("dimensions"),
@@ -113,6 +121,55 @@ def identity_document() -> dict:
                          "passage_input_type": "passage" if "passage" in types else None,
                          "query_prefix": query_template(), "passage_prefix": None},
     }
+    if revision == "REVISION_UNKNOWN":
+        doc["unverified_epoch"] = _PROCESS_EPOCH
+    return doc
+
+
+def _without_epoch(doc: dict) -> str:
+    from app.services import index_identity as ii
+
+    return ii.canonical({k: v for k, v in doc.items() if k != "unverified_epoch"})
+
+
+def reindex_required() -> bool:
+    """True when the active identity is unprovable (unknown revision) and the stored index belongs to
+    the same identity from an earlier process; no automatic re-embedding until an explicit request."""
+    if not managed():
+        return False
+    doc = identity_document()
+    if "unverified_epoch" not in doc:
+        return False
+    key = model_key()
+    if key in _REINDEX_AUTHORIZED:
+        return False
+    mine = _without_epoch(doc)
+    with get_db_connection() as conn:
+        if conn.execute("SELECT 1 FROM semantic_documents WHERE model_key=? LIMIT 1", (key,)).fetchone():
+            return False
+        try:
+            priors = conn.execute("""SELECT i.canonical FROM agtools_index_identity i
+                WHERE i.index_key != ? AND EXISTS (SELECT 1 FROM semantic_documents s WHERE s.model_key=i.index_key)""",
+                                  (key,)).fetchall()
+        except sqlite3.OperationalError:
+            return False
+    import json
+    for (canonical,) in priors:
+        try:
+            prior = json.loads(canonical)
+        except ValueError:
+            continue
+        if "unverified_epoch" in prior and _without_epoch(prior) == mine:
+            return True
+    return False
+
+
+def request_reindex() -> dict:
+    """Explicit rebuild authorisation for the current (process-local) identity."""
+    key = model_key() if managed() else None
+    if key:
+        _REINDEX_AUTHORIZED.add(key)
+    return status()
 
 
 def model_key() -> str:
@@ -136,8 +193,11 @@ def _identity_ok(conn: sqlite3.Connection) -> bool:
 
 def revision_matches() -> bool:
     if vector_index.connection() == "gateway":
+        # the route still serves the identity the key was built for (an unknown revision is handled by
+        # the process-local epoch + reindex_required, not by refusing the route)
         profile = vector_index.gateway_profile(refresh=True) or {}
-        return bool(profile) and (profile.get("model_revision") or "REVISION_UNKNOWN") != "REVISION_UNKNOWN"
+        return bool(profile) and bool(profile.get("available", True)) and \
+            str(profile.get("model") or "") == _model_and_revision()[0]
     endpoint = vector_index.EMBEDDING_URL
     if not endpoint.endswith("/api/embed"):
         return True
@@ -254,6 +314,8 @@ def status() -> dict:
         "model_revision": (_model_and_revision()[1] if managed() else MODEL_REVISION) or None,
         "connection": vector_index.connection(),
         "index_key": model_key() if managed() else None,
+        "index_state": ("reindex_required" if managed() and reindex_required() else ("active" if configured() else "unconfigured")),
+        "reindex_reason": REINDEX_REASON if managed() and reindex_required() else None,
         "max_input_chars": vector_index.MAX_INPUT_CHARS,
         "truncated_inputs": vector_index.stats["truncated_inputs"],
         "min_similarity": min_similarity,
@@ -341,6 +403,8 @@ def update_job(document_id: str, action: str) -> str:
 def _claim_batch():
     now = int(time.time())
     quiet = quiet_hours()
+    if reindex_required():
+        return None   # HF01 WP-04: no automatic re-embedding after a restart
     with get_db_connection() as conn:
         conn.execute("BEGIN IMMEDIATE")
         if is_paused(conn):
@@ -470,7 +534,7 @@ async def run_worker() -> None:
 
 
 def search(document_id: str, query: str, limit: int) -> list[tuple[str, float]]:
-    if not configured():
+    if not configured() or reindex_required():
         return []
     with get_db_connection() as conn:
         enabled, min_similarity = read_settings(conn)

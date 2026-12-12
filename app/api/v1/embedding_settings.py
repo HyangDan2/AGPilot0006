@@ -35,6 +35,8 @@ class EmbeddingStatus(EmbeddingSettings):
     indexed_documents: int
     pending_documents: int
     retrying_documents: int
+    index_state: str | None = None          # WO-B01-S03-HF01 WP-04
+    reindex_reason: str | None = None
 
 
 @router.get("", response_model=EmbeddingStatus)
@@ -81,3 +83,11 @@ def update_queue_job(document_id: str, body: JobAction):
     if result == "conflict":
         raise HTTPException(409, "Index job cannot be changed in its current state")
     return {"ok": True}
+
+
+@router.post("/reindex", response_model=EmbeddingStatus)
+def request_reindex():
+    """WO-B01-S03-HF01 WP-04: explicit rebuild of an index whose identity cannot be proven after a restart."""
+    if not semantic_index.configured():
+        raise HTTPException(409, "Embedding model is not configured")
+    return semantic_index.request_reindex()
