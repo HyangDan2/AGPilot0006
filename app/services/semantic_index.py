@@ -46,19 +46,98 @@ def quiet_hours() -> bool:
                     else (*range(QUIET_FROM, 24), *range(QUIET_UNTIL)))
 
 
+LEGACY_QWEN_QUERY = "Instruct: Given a question, retrieve relevant passages from the document\nQuery: {query}"
+
+
 def managed() -> bool:
-    return bool(vector_index.EMBEDDING_URL)
+    return vector_index.connection() is not None
+
+
+def _model_and_revision() -> tuple[str, str]:
+    if vector_index.connection() == "gateway":
+        profile = vector_index.gateway_profile() or {}
+        return str(profile.get("model") or ""), str(profile.get("model_revision") or "REVISION_UNKNOWN")
+    return vector_index.EMBEDDING_MODEL, MODEL_REVISION or "REVISION_UNKNOWN"
 
 
 def configured() -> bool:
-    return managed() and bool(MODEL_REVISION and vector_index.EMBEDDING_MODEL)
+    # C-3: an unknown model revision never proves identity, so no persistent semantic index is kept for it
+    model, revision = _model_and_revision()
+    return managed() and bool(model) and revision != "REVISION_UNKNOWN"
+
+
+def query_template() -> str | None:
+    if vector_index.connection() == "gateway":
+        profile = vector_index.gateway_profile() or {}
+        if "query" in (profile.get("input_types") or []):
+            return None
+        template = profile.get("query_template") or None
+        return template if template and template.count("{query}") == 1 else None
+    return LEGACY_QWEN_QUERY if vector_index.EMBEDDING_MODEL.startswith("qwen3-embedding") else None
+
+
+def apply_query_template(query: str) -> str:
+    template = query_template()
+    if not template:
+        return query
+    head, tail = template.split("{query}")
+    if query.startswith(head) and query.endswith(tail):
+        return query
+    return head + query + tail
+
+
+def identity_document() -> dict:
+    from app.config import settings
+    from app.services import index_identity as ii
+    from urllib.parse import urlsplit
+
+    conn_kind = vector_index.connection()
+    model, revision = _model_and_revision()
+    profile = (vector_index.gateway_profile() or {}) if conn_kind == "gateway" else {}
+    if conn_kind == "gateway":
+        route = f"{'dta' if profile.get('capability_source') == 'dta_embedding_route' else 'gateway'}:" \
+                f"{vector_index.GATEWAY_ROUTE}/embedding->{profile.get('model_config_id') or profile.get('profile_id')}"
+        endpoint = None
+    else:
+        parts = urlsplit(vector_index.EMBEDDING_URL)
+        route, endpoint = f"legacy_private:{parts.path}", f"{parts.scheme}://{parts.hostname}:{parts.port}"
+    types = set(profile.get("input_types") or [])
+    return {
+        "schema": ii.FINGERPRINT_SCHEMA,
+        "provider": {"provider_kind": conn_kind, "route_identity": route, "endpoint_identity": endpoint,
+                     "model_id": model, "model_revision": revision, "dimension": profile.get("dimensions"),
+                     "provider_config": {"ollama_num_gpu": vector_index.OLLAMA_NUM_GPU or None}, "semantic": True},
+        "chunking": ii.chunking_group(settings, max_input_chars=vector_index.MAX_INPUT_CHARS),
+        "vector_space": {"normalization": "l2", "storage": "float32", "distance_metric": "cosine",
+                         "query_input_type": "query" if "query" in types else None,
+                         "passage_input_type": "passage" if "passage" in types else None,
+                         "query_prefix": query_template(), "passage_prefix": None},
+    }
 
 
 def model_key() -> str:
-    return f"{vector_index.EMBEDDING_MODEL}:{MODEL_REVISION}:retrieval-v1"
+    from app.services import index_identity as ii
+
+    model, revision = _model_and_revision()
+    return ii.key_for(f"{model}:{revision}:retrieval-v1", ii.fingerprint_sha(identity_document()))
+
+
+def _identity_ok(conn: sqlite3.Connection) -> bool:
+    """Register the full fingerprint behind the key; a collision fails closed."""
+    from app.services import index_identity as ii
+
+    try:
+        ii.register(conn, model_key(), identity_document())
+        return True
+    except ii.IndexIdentityCollision:
+        logger.error("Semantic index identity collision; semantic search disabled")
+        return False
 
 
 def revision_matches() -> bool:
+    if vector_index.connection() == "gateway":
+        profile = vector_index.gateway_profile(refresh=True) or {}
+        return bool(profile) and (profile.get("model_revision") or "REVISION_UNKNOWN") != "REVISION_UNKNOWN"
     endpoint = vector_index.EMBEDDING_URL
     if not endpoint.endswith("/api/embed"):
         return True
@@ -171,8 +250,12 @@ def status() -> dict:
     return {
         "enabled": enabled and configured(),
         "configured": configured(),
-        "model": vector_index.EMBEDDING_MODEL if managed() else None,
-        "model_revision": MODEL_REVISION or None,
+        "model": _model_and_revision()[0] if managed() else None,
+        "model_revision": (_model_and_revision()[1] if managed() else MODEL_REVISION) or None,
+        "connection": vector_index.connection(),
+        "index_key": model_key() if managed() else None,
+        "max_input_chars": vector_index.MAX_INPUT_CHARS,
+        "truncated_inputs": vector_index.stats["truncated_inputs"],
         "min_similarity": min_similarity,
         "indexed_documents": counts.get("done", 0),
         "pending_documents": sum(counts.get(key, 0) for key in ("waiting", "scheduled", "running")),
@@ -323,6 +406,9 @@ def _index_batch() -> bool:
                 batch = batch[:1]
             if not revision_matches():
                 raise ValueError("model_revision")
+            with get_db_connection() as conn:
+                if not _identity_ok(conn):
+                    raise ValueError("index_identity_collision")
             started = time.monotonic()
             vectors = vector_index.remote_embed_batch([c["content"] for c in batch], timeout=90)
             elapsed = time.monotonic() - started
@@ -346,7 +432,8 @@ def _index_batch() -> bool:
     except (OSError, ValueError, KeyError) as exc:
         logger.warning("Semantic index could not process an embedding batch")
         code = str(exc)
-        reason = code if code in ("model_revision", "embedding_unavailable", "embedding_dimension") else "chunk_read_failed"
+        reason = code if code in ("model_revision", "embedding_unavailable", "embedding_dimension",
+                                 "index_identity_collision") else "chunk_read_failed"
         attempts += 1
         retry_after = int(time.time()) + RETRY_SECONDS
         if attempts >= MAX_ATTEMPTS:
@@ -399,9 +486,10 @@ def search(document_id: str, query: str, limit: int) -> list[tuple[str, float]]:
     if not rows:
         return []
 
-    if vector_index.EMBEDDING_MODEL.startswith("qwen3-embedding"):
-        query = f"Instruct: Given a question, retrieve relevant passages from the document\nQuery: {query}"
-    vectors = search_embedding(query)
+    with get_db_connection() as conn:
+        if not _identity_ok(conn):
+            return []
+    vectors = search_embedding(apply_query_template(query))
     dimension = rows[0]["dimension"]
     if not vectors or vectors[0].size != dimension:
         return []
@@ -428,6 +516,8 @@ def search_embedding(query: str):
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             return None
+        if vector_index.connection() == "gateway":
+            return vector_index.gateway_embed([query], timeout=remaining, role="query")
         return vector_index.remote_embed_batch([query], timeout=remaining)
     finally:
         with _gate:

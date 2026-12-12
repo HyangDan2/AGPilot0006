@@ -114,6 +114,10 @@ def init_db() -> None:
             );
         """)
         cursor.execute("CREATE INDEX IF NOT EXISTS idx_vec_doc ON document_chunk_vectors(document_id);")
+        # WO-B01-S03 U3.3: vectors carry their index identity (legacy rows keep '' and are not adopted)
+        vec_columns = {row[1] for row in cursor.execute("PRAGMA table_info(document_chunk_vectors)")}
+        if "index_key" not in vec_columns:
+            cursor.execute("ALTER TABLE document_chunk_vectors ADD COLUMN index_key TEXT NOT NULL DEFAULT ''")
 
         # 5. Search Engine Activity Logs (Track B + Track A observability)
         cursor.execute("""
