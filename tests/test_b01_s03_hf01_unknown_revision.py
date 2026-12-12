@@ -112,3 +112,22 @@ def test_reindex_endpoint_is_admin_only_and_explicit(monkeypatch):
     body = client.post(url, headers=ADMIN_HEADERS)
     assert body.status_code == 200 and body.json()["index_state"] == "active"
     assert semantic_index.model_key() in semantic_index._REINDEX_AUTHORIZED
+
+
+def test_gateway_embeddings_shape_is_accepted(monkeypatch):
+    """The shared Gateway answers {"embeddings": [...]} (its normalised shape); the DTA answers data[]."""
+    import httpx
+    _gateway(monkeypatch, UNKNOWN, [])
+    sent = []
+
+    def post(url, json=None, **kw):
+        sent.append(json)
+        return httpx.Response(200, json={"embeddings": [[3.0, 4.0] for _ in json["input"]], "dimension": 2},
+                              request=httpx.Request("POST", url))
+    monkeypatch.setattr(vector_index.httpx, "post", post)
+    out = vector_index.remote_embed_batch(["a", "b"], timeout=5)
+    assert out is not None and len(out) == 2 and abs(float(out[0][0]) - 0.6) < 1e-6
+    assert sent[-1]["input_type"] == "passage"
+    monkeypatch.setattr(vector_index.httpx, "post", lambda url, json=None, **kw: httpx.Response(
+        200, json={"embeddings": [[1.0, 0.0]]}, request=httpx.Request("POST", url)))
+    assert vector_index.remote_embed_batch(["a", "b"], timeout=5) is None      # count mismatch -> failure

@@ -73,8 +73,13 @@ def gateway_embed(texts: List[str], timeout: float, role: str) -> Optional[List[
                           headers={"Authorization": f"Bearer {GATEWAY_TOKEN}"} if GATEWAY_TOKEN else {},
                           timeout=timeout, trust_env=False)
         resp.raise_for_status()
-        items = sorted(resp.json()["data"], key=lambda item: item["index"])
-    except (httpx.HTTPError, KeyError, ValueError, TypeError):
+        payload = resp.json()
+        # HF01: the Gateway normalises to ``embeddings`` (ordered list); the DTA serves ``data[]``
+        if isinstance(payload.get("embeddings"), list):
+            vectors = payload["embeddings"]
+            return _normalized(vectors) if len(vectors) == len(texts) else None
+        items = sorted(payload["data"], key=lambda item: item["index"])
+    except (httpx.HTTPError, KeyError, ValueError, TypeError, AttributeError):
         return None
     if [item["index"] for item in items] != list(range(len(texts))):
         return None
