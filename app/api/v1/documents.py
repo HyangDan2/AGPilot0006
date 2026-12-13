@@ -139,6 +139,41 @@ async def get_document_status(
     doc = _get_authorized_doc(id, caller)
     return DocumentStatusResponse(**doc)
 
+@router.get("/{id}/original")
+def get_document_original(id: str, caller: CallerContext = Depends(get_current_caller)):
+    """Read the immutable upload from the existing store and verify its stored identity."""
+    from app.config import settings
+
+    doc = _get_authorized_doc(id, caller)
+    if (doc.get("tenant_id") or "default_tenant", doc.get("owner_id") or "default_user") != (
+        caller.tenant_id, caller.owner_id,
+    ):
+        raise HTTPException(status_code=404, detail="Document not found")
+    filename = doc.get("filename") or ""
+    if not filename or Path(filename).name != filename or filename in (".", ".."):
+        raise HTTPException(status_code=404, detail="Original unavailable")
+    path = DocumentStore(id).original_dir / filename
+    expected_path = settings.DOCUMENTS_DIR.resolve() / id / "original" / filename
+    try:
+        if path.resolve(strict=True) != expected_path or not path.is_file():
+            raise FileNotFoundError()
+        with path.open("rb") as source:
+            content = source.read(settings.MAX_FILE_SIZE_BYTES + 1)
+    except (OSError, ValueError) as exc:
+        raise HTTPException(status_code=404, detail="Original unavailable") from exc
+    digest = hashlib.sha256(content).hexdigest()
+    if (len(content) > settings.MAX_FILE_SIZE_BYTES or len(content) != doc.get("file_size")
+            or digest != doc.get("file_hash")):
+        raise HTTPException(status_code=409, detail="Original integrity mismatch")
+    live = DocumentRepository.get_live_document(id)
+    if live is None or any(live.get(key) != doc.get(key) for key in ("tenant_id", "owner_id", "file_hash", "file_size")):
+        raise HTTPException(status_code=404, detail="Original unavailable")
+    return Response(content, media_type="application/octet-stream", headers={
+        "X-Content-SHA256": digest, "X-Document-Revision": "1", "Cache-Control": "no-store",
+        "X-Content-Type-Options": "nosniff",
+    })
+
+
 @router.get("/{id}/outline", response_model=OutlineResponse)
 async def get_document_outline(
     id: str,
