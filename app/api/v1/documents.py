@@ -270,9 +270,10 @@ async def list_document_chunks(
     id: str,
     cursor: Optional[str] = Query(None, max_length=96),
     limit: int = Query(50, ge=1, le=100),
+    include_content: bool = Query(False),
     caller: CallerContext = Depends(get_current_caller),
 ):
-    """Enumerate every chunk in parser order without exposing content in the list."""
+    """Enumerate every chunk in parser order; pass include_content=true to avoid N+1 fetches."""
     doc = _get_authorized_doc(id, caller)
     if doc["status"] != "completed":
         raise HTTPException(status_code=409, detail="Document parsing is incomplete")
@@ -285,14 +286,17 @@ async def list_document_chunks(
         serialized = json.dumps(chunk["content"], ensure_ascii=False)
         prompt_units = max(len(serialized), len(serialized.encode("utf-8")) // 3) - 2
         digest.update(f"{chunk['chunk_id']}:{content_hash};".encode())
-        items.append({
+        entry = {
             "chunk_id": chunk["chunk_id"],
             "section_id": chunk.get("parent_section_id"),
             "source": chunk.get("source"),
             "token_count": chunk["token_count"],
             "prompt_units": prompt_units,
             "content_hash": content_hash,
-        })
+        }
+        if include_content:
+            entry["content"] = chunk["content"]
+        items.append(entry)
     snapshot_id = digest.hexdigest()
     offset = 0
     if cursor is not None:

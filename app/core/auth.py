@@ -64,8 +64,9 @@ def verify_document_access(doc: dict, caller: CallerContext) -> None:
     doc_tenant = doc.get("tenant_id") or "default_tenant"
     doc_owner = doc.get("owner_id") or "default_user"
 
-    # Admin scope has universal access
-    if caller.access_scope == "admin":
+    # Admin scope has universal access, EXCEPT conversation-scoped session attachments
+    # which must always enforce strict tenant/owner isolation (WO-B01-S04-NATIVE-HF01 / UAT-002).
+    if caller.access_scope == "admin" and not str(doc_tenant).startswith("session-attachment-"):
         return
 
     # Tenant isolation

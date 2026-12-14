@@ -252,6 +252,57 @@ def load_vision_capability(path: Optional[str] = None) -> VisionCapability:
         settings, "KNOWLEDGE_VISION_CAPABILITY_FILE", None
     )
     if not candidate:
+        # WO-B01-S04-NATIVE-HF01 (WP-05 / UAT-007): in Desktop DTA mode (`provider-adapter`),
+        # dynamically probe DTA's live `/ready` route status without requiring a static ops file.
+        gw_url = (os.getenv("KNOWLEDGE_VISION_GATEWAY_URL") or "").strip().rstrip("/")
+        gw_route = (os.getenv("KNOWLEDGE_VISION_GATEWAY_ROUTE") or "").strip()
+        if gw_url and gw_route == "provider-adapter":
+            try:
+                with httpx.Client(timeout=2.0, trust_env=False) as client:
+                    resp = client.get(f"{gw_url}/ready")
+                    body = resp.json() if resp.content else {}
+                routes = body.get("routes") if isinstance(body, dict) else {}
+                vision_route = routes.get("vision") if isinstance(routes, dict) else None
+                chat_route = routes.get("chat") if isinstance(routes, dict) else None
+                if isinstance(vision_route, dict) and vision_route.get("ready"):
+                    return VisionCapability(
+                        available=True,
+                        engine="gateway",
+                        model=str(vision_route.get("model_id") or vision_route.get("model") or "assigned"),
+                        capability_source="dta:/ready:vision",
+                        ocr_fallback=bool(getattr(settings, "KNOWLEDGE_OCR_ENABLED", False)),
+                        ocr_engine="tesseract" if getattr(settings, "KNOWLEDGE_OCR_ENABLED", False) else None,
+                    )
+                if (
+                    isinstance(chat_route, dict)
+                    and chat_route.get("ready")
+                    and "vision" in (chat_route.get("capabilities") or [])
+                ):
+                    return VisionCapability(
+                        available=True,
+                        engine="gateway",
+                        model=str(chat_route.get("model_id") or chat_route.get("model") or "assigned"),
+                        capability_source="dta:/ready:chat",
+                        ocr_fallback=bool(getattr(settings, "KNOWLEDGE_OCR_ENABLED", False)),
+                        ocr_engine="tesseract" if getattr(settings, "KNOWLEDGE_OCR_ENABLED", False) else None,
+                    )
+                return VisionCapability(
+                    available=False,
+                    engine="none",
+                    capability_source="dta:/ready",
+                    ocr_fallback=bool(getattr(settings, "KNOWLEDGE_OCR_ENABLED", False)),
+                    ocr_engine="tesseract" if getattr(settings, "KNOWLEDGE_OCR_ENABLED", False) else None,
+                    reason="vision_not_assigned",
+                )
+            except Exception as exc:  # noqa: BLE001
+                return VisionCapability(
+                    available=False,
+                    engine="none",
+                    capability_source="dta:/ready",
+                    ocr_fallback=bool(getattr(settings, "KNOWLEDGE_OCR_ENABLED", False)),
+                    ocr_engine="tesseract" if getattr(settings, "KNOWLEDGE_OCR_ENABLED", False) else None,
+                    reason=f"dta_ready_probe_failed:{type(exc).__name__}",
+                )
         return VisionCapability(
             available=False,
             engine="none",

@@ -108,7 +108,8 @@ def _owned_ref(service: KnowledgeService, caller: CallerContext, document_id: st
     metadata = ref.metadata or {}
     owner = metadata.get("owner_id")
     tenant = metadata.get("tenant_id")
-    if caller.access_scope == "admin" or owner is None:
+    is_session_att = str(tenant or "").startswith("session-attachment-")
+    if (caller.access_scope == "admin" and not is_session_att) or (owner is None and not is_session_att):
         return ref
     if str(owner) != caller.owner_id or str(tenant) != caller.tenant_id:
         raise HTTPException(status_code=404, detail={"code": "document_not_found", "message": document_id})
