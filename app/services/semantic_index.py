@@ -248,6 +248,7 @@ def init_schema(conn: sqlite3.Connection) -> None:
     for name, ddl in migrations.items():
         if name not in columns:
             conn.execute(f"ALTER TABLE semantic_documents ADD COLUMN {name} {ddl}")
+    _init_exclusions(conn)
     conn.execute("""
         CREATE TABLE IF NOT EXISTS semantic_queue_control (
             id INTEGER PRIMARY KEY CHECK (id = 1), paused INTEGER NOT NULL
@@ -258,6 +259,33 @@ def init_schema(conn: sqlite3.Connection) -> None:
         INSERT OR IGNORE INTO semantic_queue_control VALUES
         (1, 1 - COALESCE((SELECT enabled FROM semantic_settings WHERE id=1),0))
     """)
+
+
+def _init_exclusions(conn: sqlite3.Connection) -> None:
+    # B01-S05 HF03 CLOSE-02 U03-c (additive): documents a client uploads only for parsing (AGCore Workspace
+    # indexing embeds its own chunks) are not queued for AGTools semantic indexing.
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS semantic_exclusions (
+            document_id TEXT PRIMARY KEY, reason TEXT NOT NULL, created_at INTEGER NOT NULL
+        )
+    """)
+
+
+def set_semantic_exclusion(document_id: str, excluded: bool, reason: str = "client_parse_only") -> None:
+    """Exclude (or re-include) one document from the semantic queue; existing vectors are untouched."""
+    with get_db_connection() as conn:
+        _init_exclusions(conn)
+        if excluded:
+            conn.execute("INSERT OR IGNORE INTO semantic_exclusions VALUES (?,?,?)",
+                         (document_id, reason, int(time.time())))
+        else:
+            conn.execute("DELETE FROM semantic_exclusions WHERE document_id=?", (document_id,))
+
+
+def is_semantic_excluded(document_id: str) -> bool:
+    with get_db_connection() as conn:
+        _init_exclusions(conn)
+        return conn.execute("SELECT 1 FROM semantic_exclusions WHERE document_id=?", (document_id,)).fetchone() is not None
 
 
 def read_settings(conn: sqlite3.Connection) -> tuple[bool, float]:
@@ -290,6 +318,7 @@ QUEUE_ROWS = """
     FROM documents d LEFT JOIN semantic_documents s
         ON s.document_id = d.document_id AND s.document_version = d.updated_at AND s.model_key = ?
     WHERE d.status = 'completed'
+      AND d.document_id NOT IN (SELECT document_id FROM semantic_exclusions)
 """
 
 
@@ -416,7 +445,9 @@ def _claim_batch():
                    COALESCE(s.attempts,0), s.started_at, s.total_chunks
             FROM documents d LEFT JOIN semantic_documents s
                 ON s.document_id=d.document_id AND s.document_version=d.updated_at AND s.model_key=?
-            WHERE d.status='completed' AND (
+            WHERE d.status='completed'
+              AND d.document_id NOT IN (SELECT document_id FROM semantic_exclusions)
+              AND (
                 s.document_id IS NULL OR (s.state NOT IN ('failed','cancelled')
                   AND (s.next_offset >= 0 OR s.retry_after > 0)
                   AND (s.retry_after <= ? OR (s.reason='quiet_hours' AND ?)))

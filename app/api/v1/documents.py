@@ -47,7 +47,8 @@ def _get_authorized_doc(document_id: str, caller: CallerContext) -> Dict[str, An
 async def upload_document(
     background_tasks: BackgroundTasks,
     file: UploadFile = File(...),
-    caller: CallerContext = Depends(get_current_caller)
+    caller: CallerContext = Depends(get_current_caller),
+    semantic_index: bool = Query(True, description="false: parse only, do not queue for semantic indexing"),
 ):
     """
     Upload a document (PDF, DOCX, PPTX).
@@ -67,7 +68,9 @@ async def upload_document(
         content=content,
         owner_id=caller.owner_id,
         tenant_id=caller.tenant_id,
-        access_scope=caller.access_scope
+        access_scope=caller.access_scope,
+        # CLOSE-02 U03-c: parse only (AGCore Workspace indexing embeds its own chunks); not semantic-queued
+        semantic_index=semantic_index,
     )
 
     if not is_cached:

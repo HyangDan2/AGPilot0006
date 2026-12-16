@@ -182,3 +182,39 @@ def test_search_priority_prevents_another_background_batch(monkeypatch):
     finally:
         release.set()
         thread.join(2)
+
+
+def test_close02_u03c_parse_only_upload_is_not_queued_for_semantic_indexing(monkeypatch):
+    """B01-S05 HF03 CLOSE-02 U03-c: AGCore Workspace uploads (semantic_index=false) never enter the queue."""
+    monkeypatch.setattr(vector_index, "EMBEDDING_URL", "http://internal/v1/embeddings")
+    monkeypatch.setattr(semantic_index, "MODEL_REVISION", "close02-u03c")
+    monkeypatch.setattr(settings, "SERVICE_TOKEN", "u03c-token")
+    monkeypatch.setattr(settings, "AUTH_REQUIRED", True)
+    monkeypatch.setattr(settings, "BYPASS_AUTH_IN_DEV", False)
+    monkeypatch.setattr(semantic_index, "quiet_hours", lambda: False)
+    embedded = []
+    monkeypatch.setattr(vector_index, "remote_embed_batch", lambda texts, timeout: embedded.extend(texts) or [
+        np.array([1, 0], dtype=np.float32) for _ in texts])
+    from app.services.parser_service import DocumentService
+
+    monkeypatch.setattr(DocumentService, "process_document", staticmethod(lambda doc_id: None), raising=False)
+    headers = {"Authorization": "Bearer u03c-token", "X-HD2Lab-Role": "admiral", "X-HD2Lab-User": "admin"}
+    with TestClient(app) as client:
+        semantic_index.save_settings(True, 0.4)
+        semantic_index.set_paused(False)
+        up = client.post("/api/v1/documents", params={"semantic_index": "false"}, headers=headers,
+                         files={"file": ("ws.txt", "워크스페이스 파싱 전용 문서 close02 u03c".encode(), "text/plain")})
+        assert up.status_code < 300, up.text
+        doc_id = up.json()["document_id"]
+        DocumentStore(doc_id).save_parsed_data({}, "", [{"chunk_id": "chk_u03c", "content": "parse only"}])
+        DocumentRepository.update_status(doc_id, "completed")
+        assert semantic_index.is_semantic_excluded(doc_id)
+        queued = client.get("/api/v1/settings/embeddings/queue?state=waiting", headers=headers).json()
+        assert doc_id not in [job["document_id"] for job in queued["jobs"]]
+        while semantic_index.index_next_batch():
+            pass
+        assert "parse only" not in embedded                                   # pin 33561cd: embedded
+        # the same content uploaded normally is its own document and is queued as before
+        again = client.post("/api/v1/documents", headers=headers,
+                            files={"file": ("ws.txt", "워크스페이스 파싱 전용 문서 close02 u03c".encode(), "text/plain")})
+        assert again.status_code < 300 and not semantic_index.is_semantic_excluded(again.json()["document_id"])

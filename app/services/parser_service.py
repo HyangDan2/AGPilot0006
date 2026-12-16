@@ -22,12 +22,21 @@ class DocumentService:
         return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
     @staticmethod
+    def _mark_parse_only(doc_id: str, semantic_index: bool) -> None:
+        """CLOSE-02 U03-c: a parse-only upload is excluded from the semantic queue before its document row
+        exists, so no worker can claim it in between (each upload is a new document id)."""
+        if not semantic_index:
+            from app.services.semantic_index import set_semantic_exclusion
+            set_semantic_exclusion(doc_id, True)
+
+    @staticmethod
     def upload_and_enqueue(
         filename: str,
         content: bytes,
         owner_id: str = "default_user",
         tenant_id: str = "default_tenant",
-        access_scope: str = "private"
+        access_scope: str = "private",
+        semantic_index: bool = True,
     ) -> Tuple[str, str, bool]:
         """
         Validates, stores original, and queues document parsing.
@@ -46,6 +55,7 @@ class DocumentService:
         cached = DocumentRepository.find_cached_document(cache_key, tenant_id=tenant_id)
         if cached:
             doc_id = f"doc_{uuid.uuid4().hex[:12]}"
+            DocumentService._mark_parse_only(doc_id, semantic_index)
             source_store = DocumentStore(cached["document_id"])
             target_store = DocumentStore(doc_id)
             target_store.save_original(clean_filename, content)
@@ -86,6 +96,7 @@ class DocumentService:
 
         # 4. Fresh document enqueued
         doc_id = f"doc_{uuid.uuid4().hex[:12]}"
+        DocumentService._mark_parse_only(doc_id, semantic_index)
         store = DocumentStore(doc_id)
         store.save_original(clean_filename, content)
         
