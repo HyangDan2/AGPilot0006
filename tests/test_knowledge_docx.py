@@ -138,3 +138,22 @@ def test_unsupported_operation_is_reported_not_fatal(tmp_path):
     )
     assert result.skipped and "unsupported_for_docx" in result.skipped[0]
     assert result.applied == []
+
+
+def test_live03_sibling_headings_do_not_accumulate_in_the_section_path(tmp_path):
+    """HF03 Live UAT F-LIVE-03: a manual with 46 level-2 chapters failed to parse (500, Locator.section over
+    512 chars) because every sibling heading was appended to the path. The path is the ancestor chain."""
+    document = Document()
+    document.add_heading("운영 매뉴얼", level=1)
+    for chapter in range(1, 47):
+        document.add_heading(f"{chapter}장 운영 항목 {chapter} 절차와 책임 및 예외 처리 기준", level=2)
+        document.add_heading(f"{chapter}.1 세부 절차", level=3)
+        document.add_paragraph(f"{chapter}장 본문")
+    path = tmp_path / "manual.docx"
+    document.save(path)
+    response = docx_engine.read_path(path, _ref(), ReadRequest(document_id="kd_docxtest001"))
+    body = {node.text: node.locator.section for node in response.nodes if node.kind is NodeKind.PARAGRAPH}
+    assert body["46장 본문"] == "운영 매뉴얼 > 46장 운영 항목 46 절차와 책임 및 예외 처리 기준 > 46.1 세부 절차"
+    assert body["1장 본문"] == "운영 매뉴얼 > 1장 운영 항목 1 절차와 책임 및 예외 처리 기준 > 1.1 세부 절차"
+    for node in response.nodes:  # a sibling heading replaces its predecessor in the path, never appends to it
+        assert (node.locator.section or "").count("장 운영 항목") <= 1

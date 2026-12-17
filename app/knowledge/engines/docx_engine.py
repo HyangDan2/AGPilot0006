@@ -190,6 +190,7 @@ def read_docx(path: Path, ref: DocumentRef, request: ReadRequest) -> ReadRespons
     paragraph_index = 0
     table_index = 0
     consumed = 0
+    heading_stack: list = []
 
     body = document.element.body
     for child in body.iterchildren():
@@ -201,10 +202,12 @@ def read_docx(path: Path, ref: DocumentRef, request: ReadRequest) -> ReadRespons
             paragraph_index += 1
             node = _paragraph_node(paragraph, paragraph_index, section_path, document)
             if node.kind is NodeKind.HEADING:
-                section_path = (section_path.split(" > ")[0] if node.level == 1 else section_path)
-                section_path = (
-                    f"{section_path} > {node.text}" if section_path and node.level > 1 else node.text
-                )
+                # HF03 Live UAT F-LIVE-03: the path is the chain of ancestor headings. A heading replaces every
+                # open heading of its own or a deeper level (siblings used to accumulate past Locator's 512 chars).
+                while heading_stack and heading_stack[-1][0] >= node.level:
+                    heading_stack.pop()
+                heading_stack.append((node.level, node.text))
+                section_path = " > ".join(text for _, text in heading_stack)
             if request.mode is ReadMode.OUTLINE and node.kind is not NodeKind.HEADING:
                 continue
             nodes.append(node)
